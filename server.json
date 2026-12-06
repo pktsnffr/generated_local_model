@@ -30,7 +30,14 @@
     "spreadsheet_parser": "openpyxl",
     "docling_ocr": true,
     "allow_model_downloads": false,
-    "docling_artifacts_path": null
+    "docling_artifacts_path": null,
+    "table_max_rows": 100000,
+    "table_max_groups": 1000,
+    "analysis_timeout_seconds": 30,
+    "document_images": true,
+    "document_max_images": 12,
+    "document_image_budget_bytes": 16777216,
+    "document_image_scale": 1.0
   },
   "images": {
     "enabled": false,

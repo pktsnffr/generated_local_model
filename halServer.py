@@ -930,8 +930,10 @@ class Hal:
                         result=self.harness.request_upload(self,jid,node,session,args)
                     elif name == "read_attachments":
                         result=self.harness.read_attachments(self,jid,args.get('query'),args.get('attachment_ids'))
+                    elif name == 'analyze_table':
+                        result=self.harness.analyze_table(self,jid,session,args)
                     elif name == "inspect_images":
-                        result=self.harness.inspect_images(self,jid,node,session,args.get('question'),args.get('attachment_ids'))
+                        result=self.harness.inspect_images(self,jid,node,session,args.get('question'),args.get('attachment_ids'),args.get('image_refs'))
                     elif name == "web_search":
                         result = self.search(jid, node, args.get("query"))
                     elif name == "web_crawl":
@@ -963,7 +965,7 @@ class Hal:
                 except (ValueError, KeyError, StopIteration, TypeError) as exc:
                     result = {"error": str(exc)}
                 tool_message={"role":"tool","tool_name":name,"content":json.dumps(result)}
-                if name in ('generate_image','create_artifact') and isinstance(result,dict) and result.get("artifact"):
+                if name in ('generate_image','create_artifact','analyze_table') and isinstance(result,dict) and result.get("artifact"):
                     tool_message["artifacts"]=[result["artifact"]]
                 self.db.message(session,tool_message)
                 self.db.event(jid, "tool", {"name": name, "result": result})

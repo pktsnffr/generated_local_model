@@ -88,8 +88,8 @@ source IDs are unique across retained jobs/rounds.
 | Use case | Improvement | Practical boundary |
 | --- | --- | --- |
 | Code review/generation | Source/build-file ingestion, multiline composition, downloadable source files | Generated code is not executed/tested automatically |
-| Documents | Snapshot/readiness flow, bounded repeated retrieval, styled DOCX creation | Docling supplies text/OCR; embedded diagrams are not automatically passed to vision |
-| Spreadsheet processing | openpyxl-first XLSX avoids loading document models; removes empty column padding | Cached values/formula text only; bounds and truncation are reported |
+| Documents | Snapshot/readiness flow, bounded repeated retrieval, styled DOCX creation; follow-up adds figure selection | Raster figure limits apply; native Office charts/SmartArt need rendered input |
+| Spreadsheet processing | openpyxl-first XLSX; follow-up adds isolated filtering and grouped decimal analysis | Cached values only; configured row/group bounds; no formula execution |
 | Spreadsheet generation | Structured literal-value XLSX/CSV files and verified downloads | No spreadsheet formula engine |
 | Image understanding | Vision observations return to selected chat model; exact repeated questions reuse observations | Four images per inspection call; no trained-model accuracy claim |
 | Image generation | Fewer modules, isolated worker and shared artifact registry | Pipeline still loads per job and unloads to release GPU memory |
@@ -126,6 +126,8 @@ and public search need target-machine validation.
 Warm document/image workers could reduce repeated import/model-load costs, but
 would change memory residence, GPU scheduling and timeout recovery. They remain
 isolated until measured on the target hardware and a lifecycle design is approved.
-Likewise, document-diagram extraction, a deterministic spreadsheet calculation tool,
-sandboxed code execution and a fully asynchronous job scheduler are separate
-architectural additions. The current changes do not introduce those systems.
+The approved follow-up adds [document figure extraction and deterministic table
+analysis](tables-and-diagrams.md), using the existing subprocess, vision and artifact
+workflows. The measurements above describe the earlier optimization change, not
+the additional extraction/analysis work. Sandboxed code execution and a fully
+asynchronous job scheduler remain separate design choices.
