@@ -1,0 +1,140 @@
+# Attachments and temporary model routing
+
+## Attach a file or directory
+
+Install `requirements-documents.txt` on the model host. In Teletype:
+
+```text
+/upload "/home/gnat/Documents/report.pdf"
+/upload "/home/gnat/Documents/research folder"
+/files
+What were the largest expenses in budget.xlsx?
+/detach ATTACHMENT_ID
+```
+
+Multiple quoted paths are accepted. The native window has file/directory pickers
+and, when tkinterdnd2 is installed, native drag-and-drop. Ordinary terminals that
+paste quoted dropped paths are also supported. Uploads are read from the client,
+not by asking the server to open an arbitrary client-supplied filesystem path.
+
+Files are immutable snapshots: changing the original after upload does not change
+the evidence used by existing jobs. Attachments, original bytes, parsed text,
+structured Docling output and job references remain on halServer after disconnect.
+`/detach` excludes a file from future prompts; it does not erase archived evidence.
+Background task branches inherit their own references to the selected snapshots.
+
+Each job captures the current ready attachment IDs. Submitting a prompt while
+active files are still preprocessing gives a wait/retry message; `/upload` normally
+waits for completion itself. Closing the terminal leaves preprocessing running.
+Server restart marks unfinished conversions failed; completed conversions remain
+available, and interrupted files can be uploaded again.
+
+## Preprocessing
+
+| Input | Processing |
+| --- | --- |
+| PDF, DOCX, PPTX | Docling Markdown plus structured document export |
+| XLSX | Docling, or openpyxl when unavailable; sheet names, formula text and cached values |
+| CSV, TSV, JSON, TXT, Markdown | Bounded local text/tabular normalization |
+| PNG, JPEG, WebP, TIFF, BMP | EXIF orientation normalization, size-limited PNG for vision, optional Docling OCR |
+
+Docling runs in a separate CPU subprocess with remote model services disabled.
+Heavy dependencies are imported only inside preprocessing or generation workers.
+Conversions have a timeout, Office archives have decompressed-size/entry limits,
+and snapshots have byte/count limits. Spreadsheet formulas are recorded, never
+recalculated; an absent cached value is not presented as a computed result.
+Directories skip hidden entries, unsupported files and symlinks. Selecting a
+symlink root is rejected. Archives supplied as standalone ZIPs are not accepted.
+
+Default limits in `STATE/upload_settings.json` are 16 MiB/file, 32 active files per
+conversation, 64 MiB/client batch, 200,000 extracted characters/file, and 120 seconds
+per conversion. XLSX/CSV fallback readers inspect at most 1,000 rows and 100 columns.
+Images are limited to 25 million pixels and normalized to a 1,536-pixel long edge.
+The current model receives at most four normalized images per prompt.
+
+OCR/layout models must be available locally by default. For example:
+
+```sh
+python3 -m pip install -r requirements-documents.txt
+docling-tools models download --output-dir /absolute/path/docling-models
+```
+
+Set `docling_artifacts_path` in `STATE/upload_settings.json` to that directory and
+restart halServer. Alternatively set `allow_model_downloads=true` to permit first-use
+model downloads. Missing Docling models fail document conversion with an error;
+image originals still remain usable by a vision model when OCR is unavailable.
+Neither original files nor their text are sent to the satellite automatically.
+
+Text excerpts are selected by query/file-name relevance within a configurable
+context budget. This is bounded retrieval, not a claim that every page/row is in a
+single prompt. Ask about a named file or detach unrelated files for focused work.
+The full parsed result is stored in the snapshot's `parsed.json`; the event log
+records which excerpts and image references were used. Attachment content is
+labeled untrusted data in the model context.
+
+## Chat and vision models
+
+`/models` lists the workers selected at setup. `/model NODE` changes the conversation's
+preferred worker and persists that preference without clearing history. Selecting
+by an unambiguous running model name also works. Use halServer setup to change the
+set of installed/running workers; this command does not silently download models.
+
+If active image attachments need a vision model and the preferred worker lacks
+that capability, a running vision worker handles the turn. Later turns continue
+to use the preferred model unless the attachments still require vision. When no
+vision worker exists, only OCR/extracted text is supplied, with a limitation note.
+Ollama's actual `/api/show` capabilities determine which workers can see images.
+
+## Image generation
+
+Install `requirements-images.txt` in the same Python environment used by halServer.
+On first start, it creates `STATE/image_generation.json`. Enable it, select a model
+and `cpu`, `mps` or `cuda:N`, then restart halServer. The default SD-Turbo template
+uses 512×512, one step and guidance 0; other models may need different settings.
+See the [SD-Turbo model card](https://huggingface.co/stabilityai/sd-turbo) and the
+[Diffusers pipeline API](https://huggingface.co/docs/diffusers/api/pipelines/auto_pipeline).
+
+Weights are cache-only unless `allow_downloads=true` is explicitly set. There is no
+hosted generation fallback. `use_safetensors` is required. Pipeline dependencies,
+model licenses, device support and memory requirements must be checked on the
+model machine; catalog fit estimates for Ollama chat models do not cover diffusion.
+
+```text
+/model node-1
+/image A watercolor landscape with mountains at dawn
+Continue our earlier discussion.
+```
+
+The harness also exposes `generate_image` to capable chat models. Clear initial
+requests such as "Create an image of ..." route directly, so a text-only model is
+not asked to fabricate an image. Other phrasings can use the model tool or `/image`.
+Negative requests such as "Do not generate an image" do not trigger this rule.
+This is text-to-image generation; attached images are not automatically used for
+image editing or image-to-image diffusion.
+
+For a shared CUDA/Metal device, the manager locks affected chat workers, unloads
+their resident model, runs Diffusers in a separate process, and reloads them in
+cleanup after success, failure or timeout. The image process exits before model
+reload, releasing its allocations. CPU generation leaves GPU chat workers resident.
+Image work is serialized to avoid loading multiple diffusion pipelines together.
+The preferred conversation worker never changes. Reload failures are reported;
+an image already saved remains available even if reloading the chat model fails.
+
+Artifacts are private PNGs under `STATE/generated`, with model/seed/dimension
+metadata. The authenticated artifact endpoint supplies a copy to the client,
+normally under `STATE/downloads`. Configure a different client download directory
+or disable native image previews in `teletype.json`. Image references replay when
+the conversation is reopened. Closing the terminal does not cancel server work.
+
+## Verification
+
+The feature test output is in [uploads/routing checks](test-evidence/uploads-unittest.txt).
+Tests cover actual file-byte uploads, subprocess preprocessing, CSV/XLSX data,
+image normalization, a real terminal directory-upload workflow, persistent
+attachments/model selection, capability routing, generated PNG delivery/replay,
+and cleanup/restoration after generation failure or timeout.
+
+Docling and Diffusers adapter calls use fixtures because their packages/model
+weights are unavailable here. GPU unload/reload uses mocked Ollama responses;
+no real image synthesis or native desktop drag-and-drop is claimed by these tests.
+The existing ZeroMQ/local HTTP integration tests remain part of the suite.

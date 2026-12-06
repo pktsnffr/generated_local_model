@@ -1,0 +1,7 @@
+-r requirements.txt
+Pillow>=10,<13
+torch>=2.4,<3
+diffusers>=0.31,<1
+transformers>=4.45,<6
+accelerate>=1,<2
+safetensors>=0.4,<1

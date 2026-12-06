@@ -4,6 +4,8 @@
 import argparse
 import copy
 from Harness import Harness, WEB_TOOLS
+from attachments import AttachmentStore
+from model_routing import ImageManager, IMAGE_INSTRUCTIONS, image_intent, route_vision
 from contextlib import contextmanager
 import http.client
 import json
@@ -583,7 +585,9 @@ class Workers:
             actual = details.get("details", {}).get("quantization_level", "UNKNOWN").upper()
             if actual != node["quantization"]:
                 raise OllamaError(f"{node['model']}: expected {node['quantization']}, runtime reports {actual}")
-            node["tools"] = "tools" in details.get("capabilities", [])
+            node["capabilities"] = details.get("capabilities", [])
+            node["tools"] = "tools" in node["capabilities"]
+            node["vision"] = "vision" in node["capabilities"]
             rates = []
             # Equal generation settings. These measure deployed model/card pairs;
             # different model choices do not constitute a hardware-only comparison.
@@ -640,6 +644,11 @@ class Store:
             ''')
             if "web_request" not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
                 db.execute("ALTER TABLE jobs ADD COLUMN web_request TEXT")
+            for name, definition in [('attachment_ids',"TEXT DEFAULT '[]'"),('origin_node','TEXT'),('image_request','TEXT')]:
+                if name not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
+                    db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
+            if 'node' not in {row[1] for row in db.execute("PRAGMA table_info(sessions)")}:
+                db.execute("ALTER TABLE sessions ADD COLUMN node TEXT")
             db.execute("UPDATE jobs SET state='interrupted', error='halServer restarted; resubmit explicitly' WHERE state IN ('queued','running','waiting_approval')")
             db.execute("UPDATE approvals SET state='expired' WHERE state='pending'")
 
@@ -702,25 +711,33 @@ class Hal:
         self.submit_lock = threading.Lock()
         self.refresh_lock = threading.Lock()
         self.harness = Harness(state_dir,self.stopping,config.get("harness_config"))
+        self.attachments = AttachmentStore(state_dir,self.db)
+        self.images = ImageManager(state_dir,workers,self.stopping)
         self.harness.startup(demo=config.get("demo",False))
 
     def node(self, node_id=None):
         return next(n for n in self.config["nodes"] if n["id"] == node_id) if node_id else next(
             n for n in self.config["nodes"] if n["role"] == "Master")
 
-    def session(self, title="Main teletype", system=""):
+    def session(self, title="Main teletype", system="", node_id=None):
         sid = uuid.uuid4().hex[:12]
-        self.db.execute("INSERT INTO sessions VALUES(?,?,?,?)", (sid, str(title)[:120], now(), str(system)[:12000]))
+        selected=self.node(node_id)["id"]
+        self.db.execute("INSERT INTO sessions(id,title,created,system,node) VALUES(?,?,?,?,?)", (sid, str(title)[:120], now(), str(system)[:12000],selected))
         return sid
 
-    def submit(self, session, prompt, node=None, request_id=None, background=False, web_request=None):
+    def submit(self, session, prompt, node=None, request_id=None, background=False, web_request=None, image_request=None):
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 32000:
             raise ValueError("Prompt must be 1–32000 characters")
         if web_request is not None:
             web_request = self.harness.validate_request(web_request)
-        target = self.node(node)
-        if not self.db.rows("SELECT id FROM sessions WHERE id=?", (session,)):
-            raise ValueError("Unknown session")
+        sessions=self.db.rows("SELECT * FROM sessions WHERE id=?", (session,))
+        if not sessions: raise ValueError("Unknown session")
+        origin=self.node(node or sessions[0]['node'])
+        identifiers=self.attachments.snapshot(session)
+        if image_request is None and self.images.options['route_explicit_prompts'] and image_intent(prompt):
+            image_request={'prompt':prompt}
+        if image_request is not None: image_request=self.images.validate_request(image_request)
+        target=origin if image_request else route_vision(origin,self.config['nodes'],self.attachments.has_images(identifiers))
         request_id = request_id or uuid.uuid4().hex
         with self.submit_lock:
             previous = self.db.rows("SELECT * FROM jobs WHERE request_id=?", (request_id,))
@@ -728,7 +745,8 @@ class Hal:
                 return previous[0]
             if background:
                 original = self.db.history(session)
-                session = self.session("Task: " + prompt[:80], self.system(session))
+                session = self.session("Task: " + prompt[:80], self.system(session),origin["id"])
+                identifiers=self.attachments.clone(identifiers,session)
                 for message in original:
                     # A delegated snapshot may end in a pending tool call. Flatten
                     # snapshots to text so the child never sees an unmatched tool chain.
@@ -739,6 +757,8 @@ class Hal:
             jid = uuid.uuid4().hex[:12]
             self.db.execute("INSERT INTO jobs(id,request_id,session,node,prompt,state,created) VALUES(?,?,?,?,?,'queued',?)",
                             (jid, request_id, session, target["id"], prompt, now()))
+            self.db.execute("UPDATE jobs SET attachment_ids=?,origin_node=?,image_request=? WHERE id=?",
+                            (json.dumps(identifiers),origin['id'],json.dumps(image_request) if image_request else None,jid))
             if web_request is not None:
                 self.db.execute("UPDATE jobs SET web_request=? WHERE id=?", (json.dumps(web_request),jid))
             self.db.message(session, {"role": "user", "content": prompt})
@@ -748,10 +768,30 @@ class Hal:
     def system(self, session):
         return self.db.rows("SELECT system FROM sessions WHERE id=?", (session,))[0]["system"]
 
+    def select_model(self,session,node_id):
+        selected=self.node(node_id)
+        with self.submit_lock:
+            if not self.db.rows('SELECT id FROM sessions WHERE id=?',(session,)): raise ValueError('Unknown session')
+            if self.db.rows("SELECT id FROM jobs WHERE session=? AND state IN ('queued','running','waiting_approval')",(session,)):
+                raise ValueError('Wait for this conversation job to finish before selecting a model')
+            self.db.execute('UPDATE sessions SET node=? WHERE id=?',(selected['id'],session))
+        return {'node':selected['id'],'model':selected['model']}
+
     def _run(self, jid, node, session):
+        job=self.db.rows('SELECT * FROM jobs WHERE id=?',(jid,))[0]
+        origin=job['origin_node'] or node['id']
+        if origin!=node['id']:
+            self.db.event(jid,'model_route',{'from':origin,'to':node['id'],'state':'switching','kind':'vision'})
         try:
             self.db.execute("UPDATE jobs SET state='running' WHERE id=?", (jid,))
-            saved = self.db.rows("SELECT web_request FROM jobs WHERE id=?", (jid,))[0]["web_request"]
+            if job['image_request']:
+                artifact=self.images.generate(json.loads(job['image_request']),self.node(origin),lambda kind,value:self.db.event(jid,kind,value))
+                result='Generated image: '+artifact['name']
+                self.db.message(session,{'role':'assistant','content':result,'artifacts':[artifact]})
+                self.db.execute("UPDATE jobs SET state='completed',result=? WHERE id=?",(result,jid))
+                self.db.event(jid,'completed',result)
+                return
+            saved = job['web_request']
             if saved:
                 params = json.loads(saved)
                 name = "web_search" if "query" in params else "web_crawl"
@@ -767,18 +807,22 @@ class Hal:
             self.db.execute("UPDATE jobs SET state=?,error=? WHERE id=?",
                             ("interrupted" if self.stopping.is_set() else "failed", str(exc), jid))
             self.db.event(jid, "failed", str(exc))
+        finally:
+            if origin!=node['id']:
+                self.db.event(jid,'model_route',{'from':node['id'],'to':origin,'state':'restored','kind':'vision'})
 
-    def context(self, node, session):
-        system = "You are a local assistant. " + self.harness.instructions
+    def context(self, node, session, jid=None):
+        system = "You are a local assistant. " + self.harness.instructions + "\n" + IMAGE_INSTRUCTIONS
         if node["role"] == "Master":
             system += "Delegate independent tasks when useful. Available Slaves: " + ", ".join(
                 f"{n['id']} ({n['model']})" for n in self.config["nodes"] if n["role"] != "Master")
         if not node.get("tools"):
             system += (' To use a tool, reply with only JSON: {"tool":"web_search","arguments":{"query":"..."}}'
-                       ' or {"tool":"web_crawl","arguments":{"url":"https://example.org"}} or {"tool":"delegate","arguments":{"node":"node-ID","task":"..."}}.'
+                       ' or {"tool":"web_crawl","arguments":{"url":"https://example.org"}} or {"tool":"generate_image","arguments":{"prompt":"..."}} or {"tool":"delegate","arguments":{"node":"node-ID","task":"..."}}.'
                        ' Otherwise reply normally. Tool results will arrive as user messages.')
         system += "\n" + self.system(session)
         history = self.db.history(session)
+        for message in history: message.pop("artifacts",None)
         # Retain whole user turns, including their tool-call/result chains.
         groups = []
         for msg in history:
@@ -786,6 +830,9 @@ class Hal:
                 groups.append([])
             groups[-1].append(msg)
         budget = max(1024, (self.config["context"] - 1024) * 3 - len(system))
+        identifiers=json.loads(self.db.rows('SELECT attachment_ids FROM jobs WHERE id=?',(jid,))[0]['attachment_ids'] or '[]') if jid else self.attachments.snapshot(session)
+        file_budget=min(self.attachments.options['context_chars'],max(500,budget//3)) if identifiers else 0
+        budget-=file_budget+100 if identifiers else 0
         selected, used = [], 0
         for group in reversed(groups):
             group = copy.deepcopy(group)
@@ -812,14 +859,22 @@ class Hal:
                 else:
                     flattened.append({"role": msg["role"], "content": msg.get("content", "")})
             selected = flattened
+        if identifiers:
+            prompt=self.db.rows("SELECT prompt FROM jobs WHERE id=?",(jid,))[0]["prompt"] if jid else next((m["content"] for m in reversed(selected) if m["role"]=="user"),"")
+            evidence=self.attachments.evidence(identifiers,prompt,file_budget,node.get('vision',False))
+            user=next((m for m in reversed(selected) if m['role']=='user'),None)
+            if user:
+                user['content']+='\n\nUNTRUSTED ATTACHMENT EXCERPTS:\n'+evidence['text']
+                if evidence['images']: user['images']=evidence['images']
+            if jid: self.db.event(jid,'attachment_context',{'ids':identifiers,'text':evidence['text'],'vision_images':len(evidence['images'])})
         return [{"role": "system", "content": system}] + selected
 
     def reason(self, jid, node, session, depth=0):
-        tools = self.harness.tools + ([DELEGATE_TOOL] if depth == 0 and node["role"] == "Master" and len(self.config["nodes"]) > 1 else [])
+        tools = self.harness.tools + self.images.tools + ([DELEGATE_TOOL] if depth == 0 and node["role"] == "Master" and len(self.config["nodes"]) > 1 else [])
         for _ in range(self.harness.settings["max_tool_rounds"]):
             if self.stopping.is_set():
                 raise ValueError("Server stopping")
-            messages = self.context(node, session)
+            messages = self.context(node, session, jid)
             content, thinking, calls = [], [], []
             buffer_tool_json = not node.get("tools")
             with self.workers.locks[node["id"]]:
@@ -840,7 +895,7 @@ class Hal:
             if not calls and not node.get("tools"):
                 try:
                     instruction = json.loads("".join(content))
-                    if isinstance(instruction, dict) and instruction.get("tool") in ("web_search", "web_crawl", "delegate"):
+                    if isinstance(instruction, dict) and instruction.get("tool") in ("web_search", "web_crawl", "delegate", "generate_image"):
                         calls = [{"function": {"name": instruction["tool"], "arguments": instruction.get("arguments", {})}}]
                 except ValueError:
                     pass
@@ -864,6 +919,9 @@ class Hal:
                         result = self.search(jid, node, args.get("query"))
                     elif name == "web_crawl":
                         result = self.web(jid,node,{"urls":[args.get("url")]})
+                    elif name == "generate_image":
+                        artifact=self.images.generate({'prompt':args.get('prompt')},node,lambda kind,value:self.db.event(jid,kind,value))
+                        result={'artifact':artifact}
                     elif name == "delegate" and depth == 0 and node["role"] == "Master":
                         target = self.node(args.get("node"))
                         if target["role"] == "Master":
@@ -880,7 +938,10 @@ class Hal:
                         raise ValueError("Tool unavailable")
                 except (ValueError, KeyError, StopIteration, TypeError) as exc:
                     result = {"error": str(exc)}
-                self.db.message(session, {"role": "tool", "tool_name": name, "content": json.dumps(result)})
+                tool_message={"role":"tool","tool_name":name,"content":json.dumps(result)}
+                if name=="generate_image" and isinstance(result,dict) and result.get("artifact"):
+                    tool_message["artifacts"]=[result["artifact"]]
+                self.db.message(session,tool_message)
                 self.db.event(jid, "tool", {"name": name, "result": result})
             if len(calls) > 8:
                 raise ValueError("Too many tool calls in one response")
@@ -932,12 +993,15 @@ class Hal:
                     jobs=self.db.rows("SELECT id,node,state FROM jobs ORDER BY created DESC LIMIT 20"),
                     approvals=self.db.rows("SELECT * FROM approvals WHERE state='pending'"),
                     manifest_updating=self.refresh_lock.locked(),
+                    uploads={'options':self.attachments.options},
+                    image_generation={'enabled':self.images.options['enabled'],'model':self.images.options['model'],'config':str(self.images.path)},
                     harness={"config":str(self.harness.path),"enabled":self.harness.settings["enabled"],
                              "web_permission":self.harness.settings["web_permission"],
                              "satellite":self.harness.remote.status()})
 
     def close(self):
         self.stopping.set()
+        self.attachments.close()
         self.pool.shutdown(wait=True, cancel_futures=True)
         for pool in self.node_pools.values():
             pool.shutdown(wait=True, cancel_futures=True)
@@ -976,17 +1040,38 @@ def handler_for(hal, token):
                 body = {}
                 if self.command == "POST":
                     size = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < size <= 128000:
+                    maximum=hal.attachments.options['max_file_bytes']*4//3+4096 if path.path=='/uploads' else 128000
+                    if not 0 < size <= maximum:
                         raise ValueError("Invalid request size")
                     body = json.loads(self.rfile.read(size))
                     if not isinstance(body, dict):
                         raise ValueError("Expected a JSON object")
                 if self.command == "GET" and path.path == "/status":
                     return self.reply(200, hal.status())
+                if self.command=='GET' and path.path=='/uploads':
+                    return self.reply(200,hal.attachments.list(query.get('session',[''])[0]))
+                if self.command=='POST' and path.path=='/uploads':
+                    return self.reply(202,hal.attachments.receive(body['session'],body['name'],body['data']))
+                if self.command=='POST' and path.path=='/uploads/detach':
+                    hal.attachments.get(body['id'],body['session'])
+                    hal.db.execute('UPDATE attachments SET active=0 WHERE id=? AND session=?',(body['id'],body['session']))
+                    return self.reply(200,{'ok':True})
+                if self.command=='GET' and path.path.startswith('/artifacts/'):
+                    raw=hal.images.artifact_path(path.path.rsplit('/',1)[-1]).read_bytes()
+                    self.send_response(200)
+                    self.send_header('Content-Type','image/png')
+                    self.send_header('Content-Length',str(len(raw)))
+                    self.send_header('Cache-Control','no-store')
+                    self.end_headers()
+                    try: self.wfile.write(raw)
+                    except (BrokenPipeError,ConnectionResetError): pass
+                    return
+                if self.command=='POST' and path.path=='/sessions/model':
+                    return self.reply(200,hal.select_model(body['session'],body['node']))
                 if self.command == "GET" and path.path == "/sessions":
                     return self.reply(200, hal.db.rows("SELECT * FROM sessions ORDER BY rowid DESC"))
                 if self.command == "POST" and path.path == "/sessions":
-                    return self.reply(201, {"id": hal.session(body.get("title", "Main teletype"), body.get("system", ""))})
+                    return self.reply(201, {"id": hal.session(body.get("title", "Main teletype"), body.get("system", ""),body.get("node"))})
                 if self.command == "GET" and path.path == "/history":
                     return self.reply(200, hal.db.history(query.get("session", [""])[0],
                         max(1, min(10000, int(query["limit"][0]))) if "limit" in query else None))
@@ -996,7 +1081,7 @@ def handler_for(hal, token):
                 if self.command == "GET" and path.path == "/jobs":
                     return self.reply(200, hal.db.rows("SELECT * FROM jobs ORDER BY rowid DESC LIMIT 100"))
                 if self.command == "POST" and path.path == "/jobs":
-                    return self.reply(202, hal.submit(body["session"], body["prompt"], body.get("node"), body.get("request_id"), bool(body.get("background")), body.get("web_request")))
+                    return self.reply(202, hal.submit(body["session"], body["prompt"], body.get("node"), body.get("request_id"), bool(body.get("background")), body.get("web_request"),body.get("image_request")))
                 if self.command == "GET" and path.path == "/events":
                     after = max(0, int(query.get("after", ["0"])[0]))
                     return self.reply(200, hal.db.rows("SELECT * FROM events WHERE job=? AND id>? ORDER BY id LIMIT 500",

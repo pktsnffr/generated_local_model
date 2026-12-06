@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A reconnecting teletype for halServer. Python 3.10+, standard library only."""
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -13,10 +14,17 @@ import time
 from urllib import error, parse, request
 import uuid
 from teletype_config import Config, DEFAULT_PATH, printable
+from attachments import collect_paths, path_arguments
 
 DEFAULT_STATE = Path(os.environ.get("HAL_STATE_DIR", "~/.local/state/halServer")).expanduser()
 HELP = """/help                    Commands
 /status                  Server, models, GPU roles and pending search requests
+/upload PATH [PATH...]    Attach files or a directory; quoted paths are supported
+/files [ID]              List attachments or show conversion details
+/detach ID               Exclude an attachment from future prompts
+/models | /model NODE    List or select a running chat model
+/image PROMPT            Temporarily use the image model, then restore chat
+/images                  Show image-generation configuration
 /history                 Replay this conversation from halServer
 /sessions                List persistent conversations
 /session ID              Reconnect to a conversation
@@ -45,7 +53,7 @@ class Client:
         self.state_dir = Path(state_dir)
         self.opener = request.build_opener(request.ProxyHandler({}))
 
-    def call(self, path, payload=None):
+    def call(self, path, payload=None, timeout=3):
         # Reread connection details on every request: a server restart can change its port.
         try:
             info = json.loads((self.state_dir / "connection.json").read_text())
@@ -55,7 +63,7 @@ class Client:
                 raise ValueError("Expected the loopback halServer URL")
             req = request.Request(info["url"] + path, data=None if payload is None else json.dumps(payload).encode(),
                                   headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-            with self.opener.open(req, timeout=3) as response:
+            with self.opener.open(req, timeout=timeout) as response:
                 return json.load(response)
         except error.HTTPError as exc:
             try:
@@ -67,6 +75,27 @@ class Client:
             raise ValueError(f"Cannot reach halServer: {exc}. Start python3 halServer.py start") from exc
 
 
+    def download(self,path,target):
+        if not path.startswith('/artifacts/'): raise ValueError('Invalid artifact URL')
+        info=json.loads((self.state_dir/'connection.json').read_text())
+        parsed=parse.urlsplit(info['url'])
+        if parsed.scheme!='http' or parsed.hostname!='127.0.0.1' or parsed.username or parsed.password:
+            raise ValueError('Expected loopback artifact server')
+        token=(self.state_dir/'token').read_text().strip()
+        req=request.Request(info['url']+path,headers={'Authorization':'Bearer '+token})
+        with self.opener.open(req,timeout=15) as response:
+            data=response.read(16*1024**2+1)
+        if len(data)>16*1024**2 or not data.startswith(b'\x89PNG\r\n\x1a\n'):
+            raise ValueError('Invalid image artifact')
+        target=Path(target);target.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+        if target.is_symlink(): raise ValueError('Refusing to replace a symlink')
+        temporary=target.with_name(target.name+'.'+uuid.uuid4().hex+'.tmp')
+        with temporary.open('xb') as out:
+            os.chmod(temporary,0o600);out.write(data)
+        os.replace(temporary,target)
+        return target.resolve()
+
+
 class Terminal:
     def __init__(self, client, session=None, config=None):
         self.client, self.session = client, session
@@ -74,6 +103,7 @@ class Terminal:
         self.closed = threading.Event()
         self.output_lock = threading.Lock()
         self.notified, self.finished = set(), set()
+        self.artifacts_seen=set()
 
     def say(self, text="", end="\n"):
         with self.output_lock:
@@ -85,6 +115,54 @@ class Terminal:
     def config_event(self,event):
         self.say("Appearance configuration reloaded." if event['ok'] else
                  "Configuration rejected; keeping last valid settings: "+event['error'])
+
+    def upload(self,paths):
+        if isinstance(paths,str):
+            raw=Path(paths).expanduser()
+            paths=[raw] if raw.exists() else path_arguments(paths)
+        limits=self.client.call('/status')['uploads']['options']
+        files,skipped=collect_paths(paths,limits)
+        if not files: raise ValueError('No supported files were selected')
+        identifiers=[]
+        for path,name in files:
+            self.say('Uploading '+name+'…')
+            content=path.read_bytes()
+            if len(content)>limits['max_file_bytes']: raise ValueError('File grew beyond the upload limit')
+            value=self.client.call('/uploads',{'session':self.session,'name':name,'data':base64.b64encode(content).decode()},timeout=30)
+            identifiers.append(value['id'])
+        self.say('Preprocessing on halServer; closing this terminal leaves the uploads intact.')
+        done=set()
+        while not self.closed.is_set():
+            rows=self.client.call('/uploads?'+parse.urlencode({'session':self.session}))
+            pending=[row for row in rows if row['id'] in identifiers and row['id'] not in done]
+            for row in pending:
+                if row['state'] in ('ready','failed'):
+                    done.add(row['id'])
+                    self.say(f"{row['id']} | {row['name']} | {row['state']}"+(": "+row['error'] if row['error'] else ''))
+                    for warning in row['metadata'].get('warnings',[]): self.say('  '+warning)
+            if len(done)==len(identifiers): break
+            self.closed.wait(.2)
+        if skipped: self.say(f'Skipped {len(skipped)} unsupported or symbolic-link entries.')
+
+    def artifact(self,value):
+        identifier=value.get('id','')
+        if identifier in self.artifacts_seen: return None
+        if len(identifier)!=32 or any(c not in '0123456789abcdef' for c in identifier): raise ValueError('Invalid image artifact ID')
+        folder=self.config.snapshot()['attachments']['download_dir']
+        folder=Path(folder).expanduser() if folder else self.client.state_dir/'downloads'
+        local=self.client.download('/artifacts/'+identifier,folder/('generated-'+identifier+'.png'))
+        self.artifacts_seen.add(identifier)
+        self.say('IMAGE> '+str(local))
+        return local
+
+    @staticmethod
+    def dropped_paths(text):
+        try:
+            raw=Path(text).expanduser()
+            if raw.exists(): return [raw]
+            paths=path_arguments(text)
+            return paths if paths and len(paths)<=100 and all(p.exists() for p in paths) else None
+        except (OSError,ValueError): return None
 
     def permissions(self, status):
         for item in status["approvals"]:
@@ -112,6 +190,7 @@ class Terminal:
         for msg in self.client.call("/history?" + parse.urlencode(params)):
             if msg["role"] in ("user","assistant") and msg.get("content"):
                 self.say(f"{msg['role'].upper()}> {msg['content']}")
+            for artifact in msg.get('artifacts',[]): self.artifact(artifact)
 
     def status(self):
         state = self.client.call("/status")
@@ -142,6 +221,12 @@ class Terminal:
                     data = json.loads(event["payload"])
                     if event["kind"] == "token":
                         self.say(data, end="")
+                    elif event['kind']=='artifact':
+                        self.artifact(data)
+                    elif event['kind']=='model_route':
+                        if data['state']=='switching': self.say('\nUsing '+data['to']+' for this request…')
+                        elif data['state']=='restored': self.say('\nReturned to '+data['to']+'.')
+                        elif data['state']=='restore_failed': self.say('\nChat model reload failed: '+'; '.join(data.get('errors',[])))
                     elif event["kind"] == "web_status":
                         messages={"crawling":"Reading web sources…", "received":"Sources received; preparing an answer…",
                                   "failed":"Web lookup unavailable; continuing with that limitation."}
@@ -182,6 +267,37 @@ class Terminal:
             return False
         if command == "/help":
             self.say(HELP)
+        elif command == '/upload':
+            if not arg: raise ValueError('Usage: /upload PATH [PATH...]')
+            self.upload(arg)
+        elif command=='/files':
+            rows=self.client.call('/uploads?'+parse.urlencode({'session':self.session}))
+            if arg:
+                rows=[row for row in rows if row['id']==arg]
+                if not rows: raise ValueError('Unknown attachment')
+                self.say(json.dumps(rows[0],indent=2))
+            else:
+                for row in rows:
+                    self.say(f"{row['id']} | {row['name']} | {row['state']}"+(' | detached' if not row['active'] else ''))
+        elif command=='/detach':
+            self.client.call('/uploads/detach',{'session':self.session,'id':arg})
+            self.say('Attachment detached from future prompts.')
+        elif command in ('/models','/model'):
+            nodes=self.client.call('/status')['nodes']
+            if command=='/models' or not arg:
+                for node in nodes: self.say(f"{node['id']} | {node['model']} | vision={node.get('vision',False)}")
+            else:
+                matching=[node for node in nodes if node['id']==arg or node['model']==arg]
+                if not matching: raise ValueError('Choose a running node or model from /models; use halServer setup to change installed workers')
+                selected=max(matching,key=lambda node:node.get('tokens_per_second',0))
+                result=self.client.call('/sessions/model',{'session':self.session,'node':selected['id']})
+                self.say('Selected '+result['node']+' | '+result['model']+'. History retained.')
+        elif command=='/image':
+            if not arg: raise ValueError('Usage: /image prompt')
+            job=self.client.call('/jobs',{'session':self.session,'prompt':arg,'image_request':{'prompt':arg},'request_id':uuid.uuid4().hex})
+            self.watch(job['id'])
+        elif command=='/images':
+            self.say(json.dumps(self.client.call('/status')['image_generation'],indent=2))
         elif command == "/status":
             self.status()
         elif command == "/history":
@@ -283,7 +399,10 @@ class Terminal:
                     text = self.read_line().strip()
                     if not text:
                         continue
-                    if text.startswith("/"):
+                    paths=self.dropped_paths(text)
+                    if paths:
+                        self.upload(paths)
+                    elif text.startswith("/"):
                         if not self.command(text):
                             break
                     else:
