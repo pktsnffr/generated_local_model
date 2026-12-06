@@ -1,0 +1,415 @@
+{
+  "schema_version": 1,
+  "scope": "Ollama local-weight library; GGUF text inference",
+  "checked_at": "2026-12-05",
+  "complete": false,
+  "coverage": "Offline seed; use manifest-update to discover current families and tags. Sizes are estimates from official tag pages.",
+  "errors": [],
+  "models": [
+    {
+      "name": "qwen3:0.6b-q4_K_M",
+      "size_bytes": 523000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3:0.6b-q4_K_M",
+      "license_url": "https://ollama.com/library/qwen3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3.5:0.8b-q8_0",
+      "size_bytes": 1000000000,
+      "quantization": "Q8_0",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3.5:0.8b-q8_0",
+      "license_url": "https://ollama.com/library/qwen3.5",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "deepseek-r1:1.5b-qwen-distill-q4_K_M",
+      "size_bytes": 1100000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/deepseek-r1:1.5b-qwen-distill-q4_K_M",
+      "license_url": "https://ollama.com/library/deepseek-r1",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3:1.7b-q4_K_M",
+      "size_bytes": 1400000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3:1.7b-q4_K_M",
+      "license_url": "https://ollama.com/library/qwen3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3:0.6b-fp16",
+      "size_bytes": 1500000000,
+      "quantization": "F16",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3:0.6b-fp16",
+      "license_url": "https://ollama.com/library/qwen3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3.5:0.8b-bf16",
+      "size_bytes": 1800000000,
+      "quantization": "BF16",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3.5:0.8b-bf16",
+      "license_url": "https://ollama.com/library/qwen3.5",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3.5:2b-q4_K_M",
+      "size_bytes": 1900000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3.5:2b-q4_K_M",
+      "license_url": "https://ollama.com/library/qwen3.5",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3.5:2b-mtp-q4_K_M",
+      "size_bytes": 2600000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3.5:2b-mtp-q4_K_M",
+      "license_url": "https://ollama.com/library/qwen3.5",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3:4b-q4_K_M",
+      "size_bytes": 2600000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3:4b-q4_K_M",
+      "license_url": "https://ollama.com/library/qwen3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3.5:4b-q4_K_M",
+      "size_bytes": 3300000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3.5:4b-q4_K_M",
+      "license_url": "https://ollama.com/library/qwen3.5",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "olmo-3:7b-instruct-q4_K_M",
+      "size_bytes": 4500000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/olmo-3:7b-instruct-q4_K_M",
+      "license_url": "https://ollama.com/library/olmo-3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "gemma4:e2b-it-q4_K_M",
+      "size_bytes": 4600000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/gemma4:e2b-it-q4_K_M",
+      "license_url": "https://ollama.com/library/gemma4",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "deepseek-r1:7b-qwen-distill-q4_K_M",
+      "size_bytes": 4700000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/deepseek-r1:7b-qwen-distill-q4_K_M",
+      "license_url": "https://ollama.com/library/deepseek-r1",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3:8b-q4_K_M",
+      "size_bytes": 5200000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3:8b-q4_K_M",
+      "license_url": "https://ollama.com/library/qwen3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "gemma4:e2b-it-q8_0",
+      "size_bytes": 6000000000,
+      "quantization": "Q8_0",
+      "format": "gguf",
+      "source": "https://ollama.com/library/gemma4:e2b-it-q8_0",
+      "license_url": "https://ollama.com/library/gemma4",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "olmo-3:7b-instruct-q8_0",
+      "size_bytes": 7800000000,
+      "quantization": "Q8_0",
+      "format": "gguf",
+      "source": "https://ollama.com/library/olmo-3:7b-instruct-q8_0",
+      "license_url": "https://ollama.com/library/olmo-3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "gemma4:12b-it-q4_K_M",
+      "size_bytes": 8000000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/gemma4:12b-it-q4_K_M",
+      "license_url": "https://ollama.com/library/gemma4",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "deepseek-r1:14b-qwen-distill-q4_K_M",
+      "size_bytes": 9000000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/deepseek-r1:14b-qwen-distill-q4_K_M",
+      "license_url": "https://ollama.com/library/deepseek-r1",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "phi4:14b-q4_K_M",
+      "size_bytes": 9100000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/phi4:14b-q4_K_M",
+      "license_url": "https://ollama.com/library/phi4",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3.5:4b-bf16",
+      "size_bytes": 9300000000,
+      "quantization": "BF16",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3.5:4b-bf16",
+      "license_url": "https://ollama.com/library/qwen3.5",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3:14b-q4_K_M",
+      "size_bytes": 9300000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3:14b-q4_K_M",
+      "license_url": "https://ollama.com/library/qwen3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "gemma4:e2b-it-bf16",
+      "size_bytes": 10000000000,
+      "quantization": "BF16",
+      "format": "gguf",
+      "source": "https://ollama.com/library/gemma4:e2b-it-bf16",
+      "license_url": "https://ollama.com/library/gemma4",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "gpt-oss:20b",
+      "size_bytes": 14000000000,
+      "quantization": "MXFP4",
+      "format": "gguf",
+      "source": "https://ollama.com/library/gpt-oss:20b",
+      "license_url": "https://ollama.com/library/gpt-oss",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "mistral-small3.2:24b-instruct-2506-q4_K_M",
+      "size_bytes": 15000000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/mistral-small3.2:24b-instruct-2506-q4_K_M",
+      "license_url": "https://ollama.com/library/mistral-small3.2",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "olmo-3:7b-instruct-fp16",
+      "size_bytes": 15000000000,
+      "quantization": "F16",
+      "format": "gguf",
+      "source": "https://ollama.com/library/olmo-3:7b-instruct-fp16",
+      "license_url": "https://ollama.com/library/olmo-3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "phi4:14b-q8_0",
+      "size_bytes": 16000000000,
+      "quantization": "Q8_0",
+      "format": "gguf",
+      "source": "https://ollama.com/library/phi4:14b-q8_0",
+      "license_url": "https://ollama.com/library/phi4",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "gemma4:26b-a4b-it-q4_K_M",
+      "size_bytes": 18000000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/gemma4:26b-a4b-it-q4_K_M",
+      "license_url": "https://ollama.com/library/gemma4",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3.8:27b-q4_K_M",
+      "size_bytes": 18000000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3.8:27b-q4_K_M",
+      "license_url": "https://ollama.com/library/qwen3.8",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "olmo-3:32b-think-q4_K_M",
+      "size_bytes": 19000000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/olmo-3:32b-think-q4_K_M",
+      "license_url": "https://ollama.com/library/olmo-3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3-coder:30b-a3b-q4_K_M",
+      "size_bytes": 19000000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3-coder:30b-a3b-q4_K_M",
+      "license_url": "https://ollama.com/library/qwen3-coder",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3:30b-a3b-q4_K_M",
+      "size_bytes": 19000000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3:30b-a3b-q4_K_M",
+      "license_url": "https://ollama.com/library/qwen3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "deepseek-r1:32b-qwen-distill-q4_K_M",
+      "size_bytes": 20000000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/deepseek-r1:32b-qwen-distill-q4_K_M",
+      "license_url": "https://ollama.com/library/deepseek-r1",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3:32b-q4_K_M",
+      "size_bytes": 20000000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3:32b-q4_K_M",
+      "license_url": "https://ollama.com/library/qwen3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "mistral-small3.2:24b-instruct-2506-q8_0",
+      "size_bytes": 26000000000,
+      "quantization": "Q8_0",
+      "format": "gguf",
+      "source": "https://ollama.com/library/mistral-small3.2:24b-instruct-2506-q8_0",
+      "license_url": "https://ollama.com/library/mistral-small3.2",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "phi4:14b-fp16",
+      "size_bytes": 29000000000,
+      "quantization": "F16",
+      "format": "gguf",
+      "source": "https://ollama.com/library/phi4:14b-fp16",
+      "license_url": "https://ollama.com/library/phi4",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3.8:27b-q8_0",
+      "size_bytes": 30000000000,
+      "quantization": "Q8_0",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3.8:27b-q8_0",
+      "license_url": "https://ollama.com/library/qwen3.8",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3-coder:30b-a3b-q8_0",
+      "size_bytes": 32000000000,
+      "quantization": "Q8_0",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3-coder:30b-a3b-q8_0",
+      "license_url": "https://ollama.com/library/qwen3-coder",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "deepseek-r1:70b-llama-distill-q4_K_M",
+      "size_bytes": 43000000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/deepseek-r1:70b-llama-distill-q4_K_M",
+      "license_url": "https://ollama.com/library/deepseek-r1",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "llama3.3:70b-instruct-q4_K_M",
+      "size_bytes": 43000000000,
+      "quantization": "Q4_K_M",
+      "format": "gguf",
+      "source": "https://ollama.com/library/llama3.3:70b-instruct-q4_K_M",
+      "license_url": "https://ollama.com/library/llama3.3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "mistral-small3.2:24b-instruct-2506-fp16",
+      "size_bytes": 48000000000,
+      "quantization": "F16",
+      "format": "gguf",
+      "source": "https://ollama.com/library/mistral-small3.2:24b-instruct-2506-fp16",
+      "license_url": "https://ollama.com/library/mistral-small3.2",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3.8:27b-bf16",
+      "size_bytes": 56000000000,
+      "quantization": "BF16",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3.8:27b-bf16",
+      "license_url": "https://ollama.com/library/qwen3.8",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "qwen3-coder:30b-a3b-fp16",
+      "size_bytes": 61000000000,
+      "quantization": "F16",
+      "format": "gguf",
+      "source": "https://ollama.com/library/qwen3-coder:30b-a3b-fp16",
+      "license_url": "https://ollama.com/library/qwen3-coder",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "gpt-oss:120b",
+      "size_bytes": 65000000000,
+      "quantization": "MXFP4",
+      "format": "gguf",
+      "source": "https://ollama.com/library/gpt-oss:120b",
+      "license_url": "https://ollama.com/library/gpt-oss",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "llama3.3:70b-instruct-q8_0",
+      "size_bytes": 75000000000,
+      "quantization": "Q8_0",
+      "format": "gguf",
+      "source": "https://ollama.com/library/llama3.3:70b-instruct-q8_0",
+      "license_url": "https://ollama.com/library/llama3.3",
+      "checked_at": "2026-12-05"
+    },
+    {
+      "name": "llama3.3:70b-instruct-fp16",
+      "size_bytes": 141000000000,
+      "quantization": "F16",
+      "format": "gguf",
+      "source": "https://ollama.com/library/llama3.3:70b-instruct-fp16",
+      "license_url": "https://ollama.com/library/llama3.3",
+      "checked_at": "2026-12-05"
+    }
+  ]
+}

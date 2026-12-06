@@ -1,0 +1,12 @@
+{
+  "passed": true,
+  "inference": "deterministic DEMO fixture; no model weights or GPU",
+  "detached_service": true,
+  "terminal_reconnect_ms": 100.7,
+  "background_state_at_terminal_disconnect": "running",
+  "background_completed_after_disconnect": true,
+  "same_server_pid_after_reconnect": true,
+  "retained_jobs": 2,
+  "available_ollama": false,
+  "satellite_egress_tested": false
+}

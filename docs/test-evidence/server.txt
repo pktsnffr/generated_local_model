@@ -1,0 +1,44 @@
+$ python3 halServer.py start --demo --state-dir TEMP
+halServer launching in background (PID 235). Downloads/benchmarks: TEMP/server.log
+When READY, open: python3 teletype.py --state-dir TEMP
+
+$ cat TEMP/server.log
+halServer READY | http://127.0.0.1:38955 | DEMO — no inference
+  Master: demo-1 | DEMO-fixture | 0 tokens/s
+
+$ python3 halServer.py status --state-dir TEMP
+{
+  "service": "halServer",
+  "mode": "DEMO \u2014 no inference",
+  "started": "2026-12-06T01:04:36+00:00",
+  "nodes": [
+    {
+      "id": "demo-1",
+      "model": "DEMO-fixture",
+      "role": "Master",
+      "devices": [],
+      "tools": false,
+      "tokens_per_second": 0
+    }
+  ],
+  "jobs": [
+    {
+      "id": "dc4d251f0629",
+      "node": "demo-1",
+      "state": "completed"
+    },
+    {
+      "id": "1c8d2fc36adc",
+      "node": "demo-1",
+      "state": "completed"
+    }
+  ],
+  "approvals": [],
+  "manifest_updating": false
+}
+
+$ python3 -m unittest discover -s tests -v
+----------------------------------------------------------------------
+Ran 42 tests in 1.936s
+
+OK

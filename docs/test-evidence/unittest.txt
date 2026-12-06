@@ -1,0 +1,50 @@
+node-1 pull: success
+node-2 pull: success
+node-3 pull: success
+test_bad_layout_retains_last_good_manifest (test_hal.ManifestTests.test_bad_layout_retains_last_good_manifest) ... ok
+test_default_tag_inspection_reads_metadata_without_weights (test_hal.ManifestTests.test_default_tag_inspection_reads_metadata_without_weights) ... ok
+test_library_pagination (test_hal.ManifestTests.test_library_pagination) ... ok
+test_new_family_discovery_tag_sizes_and_partial_failure (test_hal.ManifestTests.test_new_family_discovery_tag_sizes_and_partial_failure) ... ok
+test_cpu_runtime_explicitly_disables_gpu (test_hal.ResourceTests.test_cpu_runtime_explicitly_disables_gpu) ... ok
+test_memory_context_and_disk_are_reserved (test_hal.ResourceTests.test_memory_context_and_disk_are_reserved) ... ok
+test_nvidia_detection_hides_old_driver (test_hal.ResourceTests.test_nvidia_detection_hides_old_driver) ... ok
+test_quantization_tags (test_hal.ResourceTests.test_quantization_tags) ... ok
+test_quantization_unknown_and_unsupported_are_hidden (test_hal.ResourceTests.test_quantization_unknown_and_unsupported_are_hidden) ... ok
+test_runtime_stream_persists_tools_and_done (test_hal.ResourceTests.test_runtime_stream_persists_tools_and_done) ... ok
+test_spanning_requires_all_cards_support_format (test_hal.ResourceTests.test_spanning_requires_all_cards_support_format) ... ok
+test_worker_pinning_and_spread (test_hal.ResourceTests.test_worker_pinning_and_spread) ... ok
+test_escape_sequences_removed_from_model_output (test_hal.SatelliteTests.test_escape_sequences_removed_from_model_output) ... ok
+test_satellite_rejects_arbitrary_fetch_operation (test_hal.SatelliteTests.test_satellite_rejects_arbitrary_fetch_operation) ... ok
+test_search_has_no_forwarded_identity_or_arbitrary_url (test_hal.SatelliteTests.test_search_has_no_forwarded_identity_or_arbitrary_url) ... ok
+test_ssh_transport_is_batch_strict_and_on_demand (test_hal.SatelliteTests.test_ssh_transport_is_batch_strict_and_on_demand) ... ok
+test_background_task_and_idempotency (test_hal.ServiceTests.test_background_task_and_idempotency) ... ok
+test_denial_and_expiry_never_contact_satellite (test_hal.ServiceTests.test_denial_and_expiry_never_contact_satellite) ... ok
+test_history_survives_client_and_server_restarts (test_hal.ServiceTests.test_history_survives_client_and_server_restarts) ... ok
+test_http_auth_and_browser_origin_are_rejected (test_hal.ServiceTests.test_http_auth_and_browser_origin_are_rejected) ... ok
+test_master_delegates_to_slave_and_keeps_both_logs (test_hal.ServiceTests.test_master_delegates_to_slave_and_keeps_both_logs) ... ok
+test_pending_jobs_mark_interrupted_on_restart (test_hal.ServiceTests.test_pending_jobs_mark_interrupted_on_restart) ... ok
+test_queued_master_tasks_do_not_starve_delegation (test_hal.ServiceTests.test_queued_master_tasks_do_not_starve_delegation) ... ok
+test_real_frontend_process_reconnects_without_inference_request (test_hal.ServiceTests.test_real_frontend_process_reconnects_without_inference_request) ... ok
+test_recent_history_limit (test_hal.ServiceTests.test_recent_history_limit) ... ok
+test_same_session_concurrent_turn_is_rejected (test_hal.ServiceTests.test_same_session_concurrent_turn_is_rejected) ... ok
+test_stream_failure_is_recorded_and_replayable (test_hal.ServiceTests.test_stream_failure_is_recorded_and_replayable) ... ok
+test_text_protocol_can_request_tools_without_native_tool_support (test_hal.ServiceTests.test_text_protocol_can_request_tools_without_native_tool_support) ... ok
+test_web_search_waits_for_permission_then_only_uses_satellite (test_hal.ServiceTests.test_web_search_waits_for_permission_then_only_uses_satellite) ... ok
+test_existing_weights_do_not_need_free_disk_for_a_second_download (test_hal.WorkerTests.test_existing_weights_do_not_need_free_disk_for_a_second_download) ... ok
+test_three_cards_are_ranked_by_measured_tokens_and_pulled_when_missing (test_hal.WorkerTests.test_three_cards_are_ranked_by_measured_tokens_and_pulled_when_missing) ... ok
+test_chat_reports_http_and_protocol_errors (test_ollama_protocol.ClientTests.test_chat_reports_http_and_protocol_errors) ... ok
+test_connection_errors_are_wrapped (test_ollama_protocol.ClientTests.test_connection_errors_are_wrapped) ... ok
+test_content_on_final_record_is_not_lost (test_ollama_protocol.ClientTests.test_content_on_final_record_is_not_lost) ... ok
+test_empty_model_list (test_ollama_protocol.ClientTests.test_empty_model_list) ... ok
+test_listing_reports_http_and_protocol_errors (test_ollama_protocol.ClientTests.test_listing_reports_http_and_protocol_errors) ... ok
+test_lists_models_from_tags_endpoint (test_ollama_protocol.ClientTests.test_lists_models_from_tags_endpoint) ... ok
+test_malformed_hosts_raise_application_errors (test_ollama_protocol.ClientTests.test_malformed_hosts_raise_application_errors) ... ok
+test_pull_errors_and_incomplete_download_raise (test_ollama_protocol.ClientTests.test_pull_errors_and_incomplete_download_raise) ... ok
+test_pull_streams_progress_and_sends_model (test_ollama_protocol.ClientTests.test_pull_streams_progress_and_sends_model) ... ok
+test_reasoning_chunks_do_not_replace_the_answer (test_ollama_protocol.ClientTests.test_reasoning_chunks_do_not_replace_the_answer) ... ok
+test_streams_content_and_sends_model_and_history (test_ollama_protocol.ClientTests.test_streams_content_and_sends_model_and_history) ... ok
+
+----------------------------------------------------------------------
+Ran 42 tests in 1.936s
+
+OK
