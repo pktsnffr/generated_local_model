@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""On-demand search-only proxy. Install as /home/gnat/satellite.py on satellite.
-
-Invoked over SSH with --stdio; no listening port, persistent daemon, or API key.
-Only an approved search query crosses the link. Search HTTP originates here.
-"""
+"""Satellite-hosted HTML crawler with authenticated CURVE ZeroMQ JSON RPC."""
 import argparse
 import html
 from html.parser import HTMLParser
@@ -97,22 +93,335 @@ def search(query, opener=None):
     return {"query": query, "egress": "satellite", "results": results, "untrusted_source_data": True}
 
 
+
+import hashlib
+import http.client
+import ipaddress
+from pathlib import Path
+import queue
+import secrets
+import signal
+import socket
+import ssl
+import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from urllib import robotparser
+
+PROTOCOL = 1
+SERVICE = "hal-satellite-crawler"
+MAX_MESSAGE = 512 * 1024
+USER_AGENT = "halCrawler/1.0"
+BUILD_HASH = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def require_zmq():
+    try:
+        import zmq
+    except ImportError as exc:
+        raise ValueError("Install pyzmq: python3 -m pip install 'pyzmq>=26,<28'") from exc
+    if not zmq.has("curve"):
+        raise ValueError("pyzmq/libzmq must support CURVE")
+    return zmq
+
+
+def credentials(state_dir):
+    path = Path(state_dir) / "credentials.json"
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not path.exists():
+        zmq = require_zmq()
+        public, secret = zmq.curve_keypair()
+        value = dict(server_public=public.decode(), server_secret=secret.decode(), token=secrets.token_urlsafe(32))
+        # Bootstrap and the listener may race; exclusive creation never rotates a live key.
+        try:
+            with path.open("x") as out:
+                os.chmod(path, 0o600)
+                json.dump(value, out)
+        except FileExistsError:
+            pass
+    return json.loads(path.read_text())
+
+
+def public_address(url):
+    parsed = parse.urlsplit(url)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password
+            or len(url) > 2048 or parsed.port not in (None, 80, 443)):
+        raise ValueError("Only public HTTP(S) URLs on ports 80/443 are allowed")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    addresses = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    ips = [item[4][0] for item in addresses]
+    if not ips or any(not ipaddress.ip_address(ip).is_global for ip in ips):
+        raise ValueError("Private, loopback, link-local, and reserved targets are blocked")
+    return parsed, ips[0], port
+
+
+def download(url, deadline, limit=MAX_BODY):
+    parsed, ip, port = public_address(url)
+    timeout = min(10, deadline - time.monotonic())
+    if timeout <= 0:
+        raise ValueError("Crawl deadline reached")
+    cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = cls(parsed.hostname, port, timeout=timeout)
+    # Pin the verified address, retaining the hostname for TLS certificate and Host checks.
+    conn._create_connection = lambda address, timeout, source_address=None: socket.create_connection((ip, port), timeout, source_address)
+    try:
+        conn.request("GET", parse.urlunsplit(("", "", parsed.path or "/", parsed.query, "")),
+                     headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity", "Accept": "text/html,text/plain"})
+        response = conn.getresponse()
+        if response.status in (301, 302, 303, 307, 308):
+            return response.status, {k.lower():v for k,v in response.getheaders()}, b"", False
+        chunks, size, truncated = [], 0, False
+        while size <= limit:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("Crawl deadline reached")
+            if conn.sock:
+                conn.sock.settimeout(min(10, remaining))
+            chunk = response.read1(min(65536, limit + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        data = b"".join(chunks)
+        truncated = len(data) > limit
+        return response.status, {k.lower(): v for k, v in response.getheaders()}, data[:limit], truncated
+    finally:
+        conn.close()
+
+
+class Document(HTMLParser):
+    def __init__(self, url):
+        super().__init__(convert_charrefs=True)
+        self.url, self.parts, self.title, self.links = url, [], [], []
+        self.hidden, self.in_title = 0, False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript", "template"):
+            self.hidden += 1
+        if tag == "title":
+            self.in_title = True
+        if tag == "a" and not self.hidden:
+            href = dict(attrs).get("href", "")
+            url = public_url(parse.urljoin(self.url, href))
+            if url and url not in self.links and len(self.links) < 50:
+                self.links.append(url.split("#")[0])
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript", "template"):
+            self.hidden = max(0, self.hidden - 1)
+        if tag == "title":
+            self.in_title = False
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title.append(data)
+        elif not self.hidden:
+            self.parts.append(data)
+
+
+class Crawler:
+    def __init__(self):
+        self.robots = {}
+
+    def allowed(self, url, deadline):
+        parsed = parse.urlsplit(url)
+        origin = parse.urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
+        if origin not in self.robots:
+            status, _, body, truncated = download(origin + "/robots.txt", deadline, 128000)
+            if status == 404:
+                self.robots[origin] = None
+            elif status == 200 and not truncated:
+                rules = robotparser.RobotFileParser()
+                rules.parse(body.decode("utf-8", errors="replace").splitlines())
+                self.robots[origin] = rules
+            else:
+                raise ValueError(f"Cannot verify robots.txt (HTTP {status})")
+        return self.robots[origin] is None or self.robots[origin].can_fetch(USER_AGENT, url)
+
+    def page(self, url, source_id, max_chars, deadline):
+        original = url
+        for _ in range(6):
+            public_address(url)
+            if not self.allowed(url, deadline):
+                raise ValueError("Disallowed by robots.txt")
+            status, headers, body, truncated = download(url, deadline)
+            if status in (301, 302, 303, 307, 308):
+                if not headers.get("location"):
+                    raise ValueError("Redirect is missing a Location header")
+                url = parse.urljoin(url, headers["location"])
+                continue
+            if status != 200:
+                raise ValueError(f"HTTP {status}")
+            content_type = headers.get("content-type", "").split(";")[0].lower()
+            if content_type not in ("text/html", "application/xhtml+xml", "text/plain"):
+                raise ValueError("Unsupported content type: " + content_type)
+            text = body.decode("utf-8", errors="replace")
+            doc = Document(url)
+            if content_type == "text/plain":
+                title, links = url, []
+            else:
+                doc.feed(text)
+                title, text, links = " ".join(doc.title), " ".join(doc.parts), doc.links
+            text = " ".join(text.split())
+            return dict(source_id=source_id, url=original, final_url=url, title=title[:300] or url,
+                        text=text[:max_chars], links=links, fetched_at=timestamp(), status=status,
+                        content_type=content_type, truncated=truncated or len(text) > max_chars)
+        raise ValueError("Too many redirects")
+
+    def crawl(self, params):
+        if not isinstance(params, dict) or set(params) - {"query", "urls", "max_pages", "max_chars", "depth"}:
+            raise ValueError("Invalid crawl parameters")
+        query, urls = params.get("query"), params.get("urls", [])
+        if not isinstance(urls, list) or len(urls) > 5 or any(not isinstance(u, str) or len(u)>2048 for u in urls):
+            raise ValueError("urls must contain at most five URL strings")
+        if query is not None and (not isinstance(query, str) or not 1 <= len(query.strip()) <= 500):
+            raise ValueError("query must be 1–500 characters")
+        if not query and not urls:
+            raise ValueError("A query or URL is required")
+        pages, chars, depth = params.get("max_pages", 3), params.get("max_chars", 6000), params.get("depth", 0)
+        for value, low, high in ((pages,1,5),(chars,200,12000),(depth,0,1)):
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError("Invalid crawl limits")
+        deadline = time.monotonic() + 45
+        results = search(query)["results"] if query else []
+        pending = [(u, 0) for u in urls + [r["url"] for r in results]]
+        seen, sources, errors = set(), [], []
+        attempts = 0
+        while pending and attempts < pages and time.monotonic() < deadline:
+            url, level = pending.pop(0)
+            if url in seen:
+                continue
+            seen.add(url)
+            attempts += 1
+            try:
+                item = self.page(url, f"S{len(sources)+1}", chars, deadline)
+                sources.append(item)
+                if level < depth:
+                    origin = parse.urlsplit(item["final_url"]).netloc
+                    pending.extend((link,level+1) for link in item["links"] if parse.urlsplit(link).netloc == origin)
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                errors.append({"url":url,"error":str(exc)[:500]})
+        return dict(query=query, egress="satellite", sources=sources, search_results=results,
+                    errors=errors, fetched_at=timestamp(), untrusted_source_data=True)
+
+
+def envelope(request_id, data=None, error=None):
+    return dict(version=PROTOCOL, request_id=request_id, ok=error is None, data=data, error=error)
+
+
+class RPC:
+    def __init__(self, keys, crawler_factory=Crawler):
+        self.keys, self.crawler_factory = keys, crawler_factory
+        self.cache, self.lock = OrderedDict(), threading.Lock()
+
+    def validate(self, message):
+        if not isinstance(message, dict) or set(message) != {"version","request_id","token","operation","params"}:
+            raise ValueError("Invalid RPC envelope")
+        if not isinstance(message["token"], str) or not secrets.compare_digest(message["token"], self.keys["token"]):
+            raise ValueError("Unauthorized")
+        if type(message["version"]) is not int or message["version"] != PROTOCOL or not isinstance(message["request_id"],str) or not 8 <= len(message["request_id"]) <= 64:
+            raise ValueError("Invalid protocol version or request ID")
+        if message["operation"] not in ("health", "crawl"):
+            raise ValueError("Unknown operation")
+
+    def handle(self, message):
+        request_id = message.get("request_id") if isinstance(message,dict) else None
+        try:
+            self.validate(message)
+            if message["operation"] == "health":
+                return envelope(request_id, dict(service=SERVICE, protocol=PROTOCOL,
+                    build=BUILD_HASH))
+            fingerprint = hashlib.sha256(json.dumps(message["params"],sort_keys=True).encode()).hexdigest()
+            with self.lock:
+                previous = self.cache.get(request_id)
+                if previous:
+                    if previous[0] != fingerprint:
+                        raise ValueError("Request ID reused with different parameters")
+                    return previous[1]
+            response = envelope(request_id, self.crawler_factory().crawl(message["params"]))
+            with self.lock:
+                self.cache[request_id] = (fingerprint,response)
+                while len(self.cache) > 64:
+                    self.cache.popitem(last=False)
+            return response
+        except Exception as exc:
+            return envelope(request_id, error={"code":"crawl_failed", "message":str(exc)[:1000]})
+
+
+def serve(bind, keys, stop=None, crawler_factory=Crawler):
+    zmq = require_zmq()
+    stop = stop or threading.Event()
+    context = zmq.Context()
+    listener = context.socket(zmq.ROUTER)
+    listener.linger, listener.maxmsgsize = 0, 65536
+    listener.sndhwm = listener.rcvhwm = 64
+    listener.curve_server = True
+    listener.curve_secretkey = keys["server_secret"].encode()
+    listener.bind(bind)
+    replies, capacity = queue.Queue(), threading.BoundedSemaphore(8)
+    rpc = RPC(keys,crawler_factory)
+    pool = ThreadPoolExecutor(max_workers=4)
+    def process(identity, message):
+        try:
+            replies.put((identity,rpc.handle(message)))
+        finally:
+            capacity.release()
+    try:
+        while not stop.is_set():
+            if listener.poll(50):
+                frames = listener.recv_multipart()
+                if len(frames) == 3 and frames[1] == b"":
+                    identity, _, raw = frames
+                    try:
+                        message = json.loads(raw)
+                        rpc.validate(message)
+                        if message["operation"] == "health":
+                            replies.put((identity,rpc.handle(message)))
+                        elif capacity.acquire(blocking=False):
+                            pool.submit(process,identity,message)
+                        else:
+                            replies.put((identity,envelope(message["request_id"],error={"code":"busy","message":"Crawler queue is full"})))
+                    except (ValueError, TypeError, KeyError) as exc:
+                        replies.put((identity,envelope(None,error={"code":"bad_request","message":str(exc)})))
+            while not replies.empty():
+                identity, response = replies.get_nowait()
+                raw = json.dumps(response).encode()
+                if len(raw) > MAX_MESSAGE:
+                    raw = json.dumps(envelope(response["request_id"],error={"code":"too_large","message":"Response too large"})).encode()
+                try:
+                    listener.send_multipart([identity,b"",raw],flags=zmq.DONTWAIT)
+                except zmq.Again:
+                    pass
+    finally:
+        pool.shutdown(wait=True,cancel_futures=True)
+        listener.close()
+        context.term()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stdio", action="store_true", required=True)
-    parser.parse_args(argv)
+    parser.add_argument("--state-dir",type=Path,default=Path("~/.local/share/hal-satellite").expanduser())
+    parser.add_argument("--bind",default="tcp://*:5557")
+    parser.add_argument("--init",action="store_true",help="Print client credentials for delivery over trusted SSH")
+    args = parser.parse_args(argv)
     try:
-        raw = sys.stdin.buffer.read(8193)
-        if len(raw) > 8192:
-            raise ValueError("Request too large")
-        message = json.loads(raw)
-        if not isinstance(message, dict) or message.get("operation") != "search" or set(message) != {"operation", "query"}:
-            raise ValueError("Only {operation: search, query: text} is accepted")
-        result = search(message["query"])
-        print(json.dumps(result))
+        keys = credentials(args.state_dir)
+        if args.init:
+            print(json.dumps({k:keys[k] for k in ("server_public","token")}))
+            return 0
+        stop = threading.Event()
+        for sig in (signal.SIGINT,signal.SIGTERM):
+            signal.signal(sig,lambda *_:stop.set())
+        serve(args.bind,keys,stop)
         return 0
-    except (OSError, ValueError, KeyError) as exc:
-        print(json.dumps({"error": str(exc)}))
+    except (OSError,ValueError) as exc:
+        print(str(exc),file=sys.stderr)
         return 1
 
 

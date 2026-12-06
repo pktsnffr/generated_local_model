@@ -1,8 +1,10 @@
 # halServer + Teletype
 
 Python 3.10+ programs for running local open-weight models with a persistent,
-reconnecting terminal. Runtime code uses the standard library; inference requires
-[Ollama](https://ollama.com/download). The satellite needs Python and outbound HTTPS.
+reconnecting terminal. Inference requires [Ollama](https://ollama.com/download).
+The model host and satellite use [PyZMQ](https://pyzmq.readthedocs.io/) for crawler
+communication. The satellite needs outbound HTTP(S); its crawler runs as a resident
+service. The command-line Teletype client uses the standard library.
 
 `ollama_chat.py` has been refactored into these programs:
 
@@ -10,7 +12,10 @@ reconnecting terminal. Runtime code uses the standard library; inference require
 | --- | --- |
 | `halServer.py` | Hardware detection, compatible model selection, downloads, Ollama workers, benchmarks, persistent chat/tasks, tool orchestration and HTTP service |
 | `teletype.py` | Streaming terminal, conversation reconnection, background-task controls and search-permission responses |
-| `satellite.py` | On-demand search proxy executed by SSH on `gnat@satellite` |
+| `satellite.py` | Resident web crawler: searches, reads public pages, and returns structured evidence over authenticated ZeroMQ |
+| `Harness.py`, `harness.json` | Web-tool instructions, approval policy, context budgets, and automatic satellite provisioning |
+| `crawler_transport.py` | ZeroMQ client, health checks, and SSH deployment to `gnat@satellite` |
+| `teletype.json` | Validated font, color, symbol, window, prompt, history, and polling options |
 | `model_manifest.json` | Offline model snapshot; the server maintains an independently updated copy |
 
 The original Ollama HTTP transport and its protocol regression tests are retained.
@@ -25,7 +30,8 @@ demonstrate real model inference or GPU performance.
 ### Persistent server
 
 The server starts as a detached process, exposes its status API, and retains job
-results independently of the terminal. The capture also shows the 42 passing tests.
+results independently of the terminal. The capture also shows the initial refactor's 42 passing tests. Current crawler
+and appearance checks are described in the [crawler/harness report](docs/crawler-harness.md#verification).
 
 ![halServer running in the background, API status, and passing tests](docs/test-evidence/server.png)
 
@@ -44,6 +50,7 @@ and the checks that still require the target GPUs and satellite machine.
 ## First run on the model machine
 
 ```sh
+python3 -m pip install -r requirements.txt
 python3 halServer.py resources
 python3 halServer.py setup
 ```
@@ -57,7 +64,7 @@ long time; subsequent terminal connections do not reload models.
 ```sh
 # Wait for READY in ~/.local/state/halServer/server.log, then:
 python3 teletype.py
-# Or launch a separate desktop terminal:
+# Or launch a separate font-configurable Tk terminal window:
 python3 teletype.py --new-window
 ```
 
@@ -72,6 +79,12 @@ python3 halServer.py stop
 python3 halServer.py start             # Reuse saved allocation; run setup to change it
 python3 halServer.py start --foreground
 ```
+
+On normal startup, the harness checks the satellite crawler in the background.
+A healthy matching service is reused. Otherwise it uploads the crawler over SSH,
+creates its user-owned virtual environment, installs PyZMQ if needed, and starts
+the remote process. `/status` reports readiness or an actionable deployment error.
+Local chat remains available while the crawler starts.
 
 Default state is `~/.local/state/halServer` (or `HAL_STATE_DIR`). Use
 `--state-dir PATH` on both applications for another instance. Setup accepts
@@ -149,7 +162,9 @@ Every child job has its own retained conversation and result.
 | `/new [title]` | Start another persistent conversation |
 | `/sessions`, `/session ID`, `/history` | Browse retained conversations |
 | `/search query` | Ask the model to request a satellite search |
-| `/approve ID`, `/deny ID` | Respond to one model's pending search request |
+| `/approve ID`, `/deny ID` | Respond to one model's pending web request |
+| `/search query`, `/browse URL` | Fetch evidence through the crawler, inject it into context, and answer automatically |
+| `/config` | Show the appearance JSON path and validation status |
 | `/catalog`, `/update` | Inspect the manifest or start an asynchronous refresh |
 | `/help`, `/quit` | Help or disconnect |
 
@@ -170,39 +185,77 @@ The control API is loopback-only with a local bearer token and rejects browser
 Origin headers. Treat the local user account and its worker ports as trusted.
 There is no external network API to expose by default.
 
-## Satellite search
+## Remote crawler and model harness
 
-From the model machine, deploy the third program to the existing SSH account:
+`Harness.py` contains the web-request instructions and context-processing logic.
+Models can call `web_search` or `web_crawl`; the harness waits for the remote result,
+archives the complete structured response, adds a bounded source block to the
+model's context, and resumes generation. Explicit `/search` and `/browse` commands
+force the evidence step even if the model does not request a tool itself. Models
+without native tools can use the existing JSON text tool protocol.
+
+The default harness options are copied from `harness.json` into
+`STATE/harness.json` on first start. Edit that copy and restart halServer, or select
+another file with `--harness-config PATH`. Set `enabled` to `false` to disable web
+tools and satellite startup checks. `web_permission` accepts:
+
+| Policy | Behavior |
+| --- | --- |
+| `ask` (default) | Require approval for each web request; then resume automatically |
+| `allow` | Run the complete browse-to-answer workflow without an approval prompt |
+| `deny` | Supply a disabled-access result to the model without contacting the crawler |
+
+The default satellite settings target `tcp://satellite:5557` and `gnat@satellite`.
+On startup, a matching healthy crawler is reused. If it is unavailable,
+`auto_provision` copies the standalone program over the existing headless SSH
+connection, creates `~/.local/share/hal-satellite/.venv`, installs PyZMQ when
+`install_dependencies` is enabled, and starts the resident service. SSH uses batch
+mode and strict host-key checking; it is used for provisioning, not query traffic.
+The target account needs Python's venv support and a trusted known-host entry.
+
+The crawler protocol uses CURVE-encrypted ZeroMQ JSON messages and a per-install
+request token. Credentials are exchanged over SSH and saved with mode 0600;
+secret files stay outside the repository. No pickle serialization is used.
+The crawler's port must be reachable over the direct link. The remote crawler
+continues running when Teletype or halServer closes and is reused on later starts.
+
+The crawler returns source IDs, URLs, titles, extracted page text, links, timestamps,
+truncation flags, and per-page errors. It honors robots.txt, checks public HTTP(S)
+targets and redirects, pins resolved addresses, and limits pages, bytes, depth,
+concurrency, and crawl duration. It reads HTML/plain text; JavaScript-only pages,
+PDFs, logins, CAPTCHAs and provider automation blocks are reported as limitations.
+Search defaults to DuckDuckGo HTML, with optional `SATELLITE_SEARXNG_URL` configured
+in the remote account's startup environment. A failed satellite never triggers a
+local browsing fallback. Downloads and manifest polling remain separate operations.
+
+See [crawler and harness documentation](docs/crawler-harness.md) for the wire
+format, manual deployment, settings, tests, and target-machine validation limits.
+Tools improve access to current evidence; answer quality still depends on the
+selected local model and its tool-following ability.
+
+## Teletype appearance and live validation
+
+All presentation options are in **`teletype.json`** beside the client. Use
+`--config PATH` for another file or `/config` to find the active file.
 
 ```sh
-scp satellite.py gnat@satellite:~/satellite.py
-ssh gnat@satellite 'python3 satellite.py --help'
+python3 teletype.py --check-config
+python3 teletype.py --window
+python3 teletype.py --config my-theme.json --new-window
 ```
 
-The model machine uses its existing SSH keys and known-host entry. Search invokes:
+The watcher checks for content changes every 0.25 seconds by default, including
+atomic file replacement. Each observed changed version is parsed and validated.
+Valid edits apply live; invalid JSON, unknown fields or invalid values produce an
+error and preserve the last valid settings. The watcher continues while waiting
+for user input or model output. Validation also runs before startup.
 
-```sh
-ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 \
-  gnat@satellite python3 satellite.py --stdio
-```
-
-The server sends a JSON search query over stdin only **after** the user approves
-that individual model's query in Teletype. A denial, a 15-minute timeout, or failed
-SSH does not fall back to direct Internet search. There is no idle SSH tunnel,
-satellite listener or arbitrary URL-fetch endpoint. Both Master and Slaves use the
-same permission gate. Pending requests stay on the server when Teletype closes.
-
-The satellite fetches DuckDuckGo HTML search results by default. Some providers
-block automation; alternatively set `SATELLITE_SEARXNG_URL` in the satellite's
-noninteractive SSH environment to a SearXNG instance that enables JSON output.
-Returned titles, URLs and snippets go back to the requesting model as untrusted
-source data. Only the query is forwarded, not conversation history. HTTP requests
-originate on the satellite, with no forwarded client address; this changes egress
-IP and does not promise anonymity to the search provider.
-
-Model downloads and explicit manifest polling are separate user-requested network
-operations on the model machine. The satellite is reserved for reasoning searches.
-Ollama cloud inference and built-in cloud search are disabled on managed workers.
+The native Tk window applies font family/size/weight, colors, and dimensions live.
+It needs Python Tk support (`python3-tk` on Linux). In an existing external terminal,
+font and colors belong to that emulator; prompt, symbol policy, banner, history,
+notifications and polling options still apply. `symbols.unicode=false` provides
+ASCII output, while `symbols.enabled=false` removes banner decoration. Font and
+window changes therefore need `--window` or `--new-window` to be visible.
 
 ## Model manifest and updates
 
@@ -257,9 +310,11 @@ Optional terminal-transcript PNG regeneration on Linux needs Pillow:
 python3 tests/capture_evidence.py
 ```
 
-See [the execution report](docs/verification.md) and its two terminal screenshots.
-This environment has no Ollama, GPUs, or accessible satellite; real-weight
-throughput, vendor placement and satellite egress have not been tested here.
+The [initial execution report](docs/verification.md) retains the chat/reconnection
+captures. The [crawler/harness report](docs/crawler-harness.md#verification) records
+real local CURVE ZeroMQ and HTTP tests, model fixtures, and live-config checks.
+Physical satellite provisioning, public-web egress, real GPU inference, and native
+window rendering still need validation on the target machines.
 
 ## Reference documentation
 
