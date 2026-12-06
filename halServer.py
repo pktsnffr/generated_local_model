@@ -6,6 +6,7 @@ import copy
 from Harness import Harness, WEB_TOOLS, DELEGATE_TOOL
 from attachments import AttachmentStore, IMAGES
 from model_routing import ImageManager
+from ollama_setup import ensure_ollama, find_ollama
 from contextlib import contextmanager
 import http.client
 import json
@@ -268,7 +269,7 @@ def detect_resources(state_dir=DEFAULT_STATE):
     return dict(checked_at=now(), cpu=platform.processor() or platform.machine(),
                 cpu_threads=threads, ram_total_bytes=total,
                 ram_available_bytes=available, disk_free_bytes=shutil.disk_usage(state_dir).free,
-                gpus=gpus, ollama=shutil.which("ollama"),
+                gpus=gpus, ollama=find_ollama(),
                 cpu_formats=FLOAT_TYPES + BASIC_QUANTS)
 
 
@@ -561,7 +562,8 @@ class Workers:
                     raise ValueError(f"Worker port {port} is busy; refusing to use an unmanaged Ollama") from exc
             log = (self.state_dir / (node["id"] + ".log")).open("a")
             try:
-                proc = subprocess.Popen(["ollama", "serve"], env=worker_environment(node, self.state_dir),
+                executable = self.config.get('resources', {}).get('ollama') or 'ollama'
+                proc = subprocess.Popen([executable, "serve"], env=worker_environment(node, self.state_dir),
                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=os.name != "nt")
             finally:
                 log.close()
@@ -1171,10 +1173,10 @@ def setup(args, state_dir):
         pass
     else:
         raise ValueError("Stop the running service before changing its hardware allocation")
+    executable = ensure_ollama()
     resources = apply_profile(detect_resources(state_dir), args.gpu_profile)
+    resources['ollama'] = executable
     print(json.dumps(resources, indent=2))
-    if not resources["ollama"]:
-        raise ValueError("Install Ollama first: https://ollama.com/download")
     manifest = Manifest(state_dir)
     if input("Poll the current Ollama model library now? [y/N]: ").lower() == "y":
         updated = manifest.refresh()
@@ -1275,8 +1277,12 @@ def main(argv=None):
             config = setup(args, state_dir)
         else:
             config = json.loads((state_dir / "config.json").read_text())
+            executable = ensure_ollama() if not config.get('demo') else None
             # Recheck current free resources, including quantization capabilities, on restart.
             resources = apply_profile(detect_resources(state_dir), args.gpu_profile)
+            if executable:
+                resources['ollama'] = executable
+                config['resources'] = resources
             by_id = {x["id"]: x for x in resources["gpus"]}
             for node in config["nodes"]:
                 node["devices"] = [by_id[d["id"]] for d in node["devices"]]
@@ -1289,6 +1295,8 @@ def main(argv=None):
         if args.foreground:
             serve(config, state_dir)
         else:
+            # Save the resolved executable before the detached child checks again.
+            atomic_json(state_dir / 'config.json', config)
             ensure_token(state_dir)
             logpath = state_dir / "server.log"
             with logpath.open("a") as log:
