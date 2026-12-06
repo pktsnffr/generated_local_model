@@ -57,7 +57,9 @@ def run_window(client,session,config):
                 line=lines.get()
                 if line is None: raise EOFError
                 if isinstance(line,tuple) and line[0]=='upload':
-                    try: self.upload(line[1])
+                    try:
+                        self.upload(line[1])
+                        if len(line)>2 and line[2]: return line[2]
                     except (ValueError,OSError) as exc: self.say('Upload error: '+str(exc))
                     continue
                 return line
@@ -70,10 +72,22 @@ def run_window(client,session,config):
             if local and self.config.snapshot()['attachments']['preview_images']:
                 events.put(('image',local))
             return local
+        def select_upload(self,value):
+            self.say('\n'+value['message'])
+            result=queue.Queue(maxsize=1)
+            events.put(('select_upload',(value,result)))
+            while not self.closed.is_set():
+                try: return result.get(timeout=.2)
+                except queue.Empty: pass
+            return None
     terminal=WindowTerminal(client,session,config)
     apply_style(root,output,entry,config.snapshot())
     def queue_files(paths):
-        if paths: lines.put(('upload',tuple(Path(path) for path in paths)))
+        if paths:
+            # A composed prompt and a drop/picker selection travel through the same queue.
+            prompt=entry.get().strip();entry.delete(0,'end')
+            if prompt: terminal.say(prompt)
+            lines.put(('upload',tuple(Path(path) for path in paths),prompt))
     tk.Button(toolbar,text='Upload files',command=lambda:queue_files(filedialog.askopenfilenames(parent=root))).pack(side='left')
     tk.Button(toolbar,text='Upload directory',command=lambda:queue_files([folder] if (folder:=filedialog.askdirectory(parent=root)) else [])).pack(side='left')
     tk.Label(toolbar,text='Drop files here' if DND_FILES else 'Install tkinterdnd2 for drag-and-drop; upload buttons are available').pack(side='left')
@@ -99,6 +113,15 @@ def run_window(client,session,config):
         while not events.empty():
             kind,data=events.get_nowait()
             if kind=='style': apply_style(root,output,entry,data)
+            elif kind=='select_upload':
+                value,result=data
+                if value['kind']=='directory':
+                    folder=filedialog.askdirectory(parent=root,title=value['message'])
+                    selected=[folder] if folder else []
+                else:
+                    types=[('Images','*.png *.jpg *.jpeg *.webp *.tif *.tiff *.bmp')] if value['kind']=='image' else [('Documents','*.pdf *.docx *.pptx *.xlsx *.csv *.tsv *.txt *.md *.json')] if value['kind']=='document' else [('Supported files','*.png *.jpg *.jpeg *.webp *.tif *.tiff *.bmp *.pdf *.docx *.pptx *.xlsx *.csv *.tsv *.txt *.md *.json')]
+                    selected=filedialog.askopenfilenames(parent=root,title=value['message'],filetypes=types)
+                result.put([Path(path) for path in selected])
             elif kind=='finished': entry.configure(state='disabled')
             elif kind=='image':
                 try:

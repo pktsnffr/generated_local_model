@@ -20,13 +20,18 @@ Use `halServer.py status`, `stop`, or `start` to manage the service.
 
 ## Work in Teletype
 
+Use ordinary prompts: **“Summarize the documentation for this software”** lets the
+model search and read relevant pages; **“Let me upload a chart, then explain it”**
+lets it request files and continue after preprocessing. The harness manages
+evidence, context limits and temporary model use. [Workflow details](docs/context-workflows.md).
+
 | Command | Action |
 | --- | --- |
-| `/upload "path"` | Attach a file or directory; multiple quoted paths work |
+| `/upload "path" -- prompt` | Attach files/directory and optionally run a prompt |
 | `/files`, `/files ID`, `/detach ID` | Inspect preprocessing or exclude a file from future prompts |
 | `/models`, `/model NODE` | List/select running chat models without clearing history |
 | `/image prompt`, `/images` | Generate an image or inspect the image backend configuration |
-| `/search query`, `/browse URL` | Read web evidence through the satellite and answer |
+| `/search query`, `/browse URL` | Optional shortcuts; the model can choose web tools itself |
 | `/approve ID`, `/deny ID` | Respond to a web-access request |
 | `/task prompt`, `/jobs`, `/watch ID` | Start, inspect, or reconnect to background work |
 | `/new`, `/sessions`, `/session ID` | Create or reopen a conversation |
@@ -35,6 +40,7 @@ Use `halServer.py status`, `stop`, or `start` to manage the service.
 The native window includes **Upload files** and **Upload directory** buttons.
 With `tkinterdnd2` installed, drop files or directories into the window. Most shell
 terminals also support dropping paths; press Enter to attach them.
+In the native window, write a prompt before choosing/dropping files to send both.
 
 ## Documents, spreadsheets, and images
 
@@ -49,8 +55,8 @@ preserved; formulas and macros are never executed. Image inputs are normalized f
 vision models. Relevant bounded excerpts enter subsequent prompts automatically.
 
 Prefetch Docling's OCR/layout models for offline use and set `docling_artifacts_path`
-in the upload configuration. A running vision model is selected automatically for
-image attachments when available; otherwise only extracted text is used.
+in the upload configuration. A running vision model can inspect image attachments
+before the selected chat model reasons about the results; otherwise only extracted text is used.
 See [uploads and routing](docs/attachments-and-images.md) for setup and limits.
 
 ## Image generation and returning to chat
@@ -78,7 +84,7 @@ appear in the native window and are downloaded to `STATE/downloads` by default.
 | File | Controls |
 | --- | --- |
 | `teletype.json` beside the client | Font, colors, symbols, window and attachment UI; validates/reloads on edits |
-| `STATE/harness.json` | Web policy, context/tool budgets, satellite endpoint and startup provisioning |
+| `STATE/harness.json` | Web policy, context/tool budgets, upload timeout, satellite and provisioning |
 | `STATE/upload_settings.json` | Upload limits, OCR, model downloads and preprocessing |
 | `STATE/image_generation.json` | Image model, device, downloads, dimensions and generation limits |
 

@@ -16,6 +16,10 @@ Multiple quoted paths are accepted. The native window has file/directory pickers
 and, when tkinterdnd2 is installed, native drag-and-drop. Ordinary terminals that
 paste quoted dropped paths are also supported. Uploads are read from the client,
 not by asking the server to open an arbitrary client-supplied filesystem path.
+For conversational selection, ask **“Let me upload a report, then summarize it.”**
+The model can request a file picker/path prompt and resume after preprocessing.
+For one-step submission use `/upload "path" -- prompt`, or compose text before a
+native picker/drop. See [prompt workflows](context-workflows.md).
 
 Files are immutable snapshots: changing the original after upload does not change
 the evidence used by existing jobs. Attachments, original bytes, parsed text,
@@ -23,9 +27,10 @@ structured Docling output and job references remain on halServer after disconnec
 `/detach` excludes a file from future prompts; it does not erase archived evidence.
 Background task branches inherit their own references to the selected snapshots.
 
-Each job captures the current ready attachment IDs. Submitting a prompt while
-active files are still preprocessing gives a wait/retry message; `/upload` normally
-waits for completion itself. Closing the terminal leaves preprocessing running.
+Each job captures current attachment IDs, including pending conversions. Submitting
+a prompt while files are preprocessing waits for those snapshots; `/upload` normally
+waits for completion itself. Later uploads do not change that job's context unless
+explicitly selected through its upload request. Closing the terminal leaves preprocessing running.
 Server restart marks unfinished conversions failed; completed conversions remain
 available, and interrupted files can be uploaded again.
 
@@ -79,9 +84,11 @@ preferred worker and persists that preference without clearing history. Selectin
 by an unambiguous running model name also works. Use halServer setup to change the
 set of installed/running workers; this command does not silently download models.
 
-If active image attachments need a vision model and the preferred worker lacks
-that capability, a running vision worker handles the turn. Later turns continue
-to use the preferred model unless the attachments still require vision. When no
+If the preferred worker lacks vision, a running vision worker first produces
+prompt-specific observations from image attachments. The preferred model then
+uses those observations for reasoning and the final answer. `inspect_images` can
+ask focused follow-up questions, and `read_attachments` retrieves different excerpts.
+The preferred model remains selected throughout. When no
 vision worker exists, only OCR/extracted text is supplied, with a limitation note.
 Ollama's actual `/api/show` capabilities determine which workers can see images.
 
@@ -138,3 +145,5 @@ Docling and Diffusers adapter calls use fixtures because their packages/model
 weights are unavailable here. GPU unload/reload uses mocked Ollama responses;
 no real image synthesis or native desktop drag-and-drop is claimed by these tests.
 The existing ZeroMQ/local HTTP integration tests remain part of the suite.
+The [current 105-test run](test-evidence/context-workflows-unittest.txt) adds
+ordinary-prompt research, upload requests, pending-file snapshots and focused vision/retrieval.
