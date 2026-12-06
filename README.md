@@ -1,77 +1,271 @@
-# Ollama terminal chat
+# halServer + Teletype
 
-A simple terminal client for local Ollama models: streaming chat, model downloads,
-and conversation history. Requires **Python 3.10+** and
-[Ollama](https://ollama.com/download); no pip packages are needed.
+Python 3.10+ programs for running local open-weight models with a persistent,
+reconnecting terminal. Runtime code uses the standard library; inference requires
+[Ollama](https://ollama.com/download). The satellite needs Python and outbound HTTPS.
 
-## Run
+`ollama_chat.py` has been refactored into these programs:
 
-1. Install Python and Ollama, then get the project:
-
-```sh
-git clone https://github.com/pktsnffr/generated_local_model.git
-cd generated_local_model
-```
-
-2. Start the Ollama app, or keep this command running in a separate terminal:
-
-```sh
-ollama serve
-```
-
-3. In the project directory, choose a model, download it, and start chatting:
-
-```sh
-python3 ollama_chat.py --catalog             # Suggestions for 24 GB VRAM
-python3 ollama_chat.py --pull qwen3:14b       # One-time download
-python3 ollama_chat.py --model qwen3:14b      # Start here on later runs
-```
-
-Run `python3 ollama_chat.py` without options to choose an installed model.
-Downloads need Internet access and free disk space on the Ollama server, which
-stores the weights outside this repository.
-
-## During chat
-
-| Command | Action |
+| File | Responsibility |
 | --- | --- |
-| `/catalog` | Show suggested models for 24 GB VRAM |
-| `/pull <model>` | Download with progress; repeat to resume |
-| `/models` | List installed models |
-| `/model [name]` | Select a model and reset the conversation |
-| `/clear` | Reset the conversation, keeping the system prompt |
-| `/help` | Show all commands |
-| `/quit` or `/exit` | Exit |
+| `halServer.py` | Hardware detection, compatible model selection, downloads, Ollama workers, benchmarks, persistent chat/tasks, tool orchestration and HTTP service |
+| `teletype.py` | Streaming terminal, conversation reconnection, background-task controls and search-permission responses |
+| `satellite.py` | On-demand search proxy executed by SSH on `gnat@satellite` |
+| `model_manifest.json` | Offline model snapshot; the server maintains an independently updated copy |
 
-Enter one message per line. Ctrl+C cancels a reply; at the prompt, Ctrl+C or
-Ctrl+D exits. History lasts only for the session. Text input only.
+The original Ollama HTTP transport and its protocol regression tests are retained.
+The old fixed 24 GB catalog and process-local conversation history are replaced.
 
-## Memory and troubleshooting
+## Functionality examples
 
-The curated catalog lists default quantized weights of roughly **5–20 GB**.
-Context and runtime need extra VRAM, so fit on a 24 GB GPU is an estimate.
-The default context is **4096 tokens**. Check placement with `ollama ps`; choose
-an 8B or 14B model if Ollama offloads to RAM. See the
-[model library](https://ollama.com/library) for current tags and sizes.
+These captures show the actual server and terminal running in `--demo` mode.
+The PNGs render captured terminal output with deterministic replies; they do not
+demonstrate real model inference or GPU performance.
 
-- Connection error: start Ollama and check `--host`.
-- Missing model: run `/pull <model>`, then `/model <model>`.
-- Slow load/download: increase `--timeout 300`; repeat `/pull` after interruption.
+### Persistent server
+
+The server starts as a detached process, exposes its status API, and retains job
+results independently of the terminal. The capture also shows the 42 passing tests.
+
+![halServer running in the background, API status, and passing tests](docs/test-evidence/server.png)
+
+### Chat, background tasks, and reconnection
+
+Teletype sends a message, starts a background task, and disconnects. Reopening it
+restores the same conversation while the task continues on the same server.
+The captured run reconnected in approximately 0.10 seconds and retrieved the
+completed task with `/jobs`.
+
+![Teletype chat, background task, terminal closure, and restored conversation](docs/test-evidence/teletype.png)
+
+See the [execution report](docs/verification.md) for transcripts, measured results,
+and the checks that still require the target GPUs and satellite machine.
+
+## First run on the model machine
 
 ```sh
-python3 ollama_chat.py --help
-python3 ollama_chat.py --model qwen3:14b --system "Answer concisely."
-python3 ollama_chat.py --host http://127.0.0.1:11434 --context-length 4096 --timeout 300
+python3 halServer.py resources
+python3 halServer.py setup
 ```
 
-The host defaults to `OLLAMA_HOST` or `http://127.0.0.1:11434`. In a cloud
-workspace, localhost means the cloud machine. Use a trusted, securely connected
-host to reach Ollama elsewhere; prompts are sent to that server.
+Setup asks whether to refresh model metadata, how to allocate GPUs, which models to
+run, and whether to poll periodically for new models. It then starts a detached
+service. The service downloads the selections, checks the actual quantization,
+loads and benchmarks them, and writes `READY` to its log. First launch can take a
+long time; subsequent terminal connections do not reload models.
 
-## Tests
+```sh
+# Wait for READY in ~/.local/state/halServer/server.log, then:
+python3 teletype.py
+# Or launch a separate desktop terminal:
+python3 teletype.py --new-window
+```
+
+Close the terminal using `/quit`, Ctrl+D, or its window close button. The server
+continues running. Open Teletype again to restore the most recent main conversation
+and inspect jobs. It restores the latest 30 messages immediately; `/history`
+replays the full log and `/session ID` selects an older conversation.
+
+```sh
+python3 halServer.py status
+python3 halServer.py stop
+python3 halServer.py start             # Reuse saved allocation; run setup to change it
+python3 halServer.py start --foreground
+```
+
+Default state is `~/.local/state/halServer` (or `HAL_STATE_DIR`). Use
+`--state-dir PATH` on both applications for another instance. Setup accepts
+`--port 8765`, `--worker-port 11500`, and `--context-length 4096`. Each worker
+gets a consecutive loopback port and its own log. Models are kept under
+`STATE/models`; an existing system Ollama daemon is not reused or stopped.
+
+## GPU allocation and quantization
+
+With two or more detected GPUs, setup offers:
+
+| Mode | Behavior |
+| --- | --- |
+| `single` | Choose one GPU for one resident model |
+| `span` | One model across all detected cards of the same vendor; sets `OLLAMA_SCHED_SPREAD=1` |
+| `independent` | One isolated Ollama process/model per card; supports more than two cards and mixed vendors |
+| `cpu` | CPU inference, including an explicit `num_gpu=0` runtime option |
+
+Worker visibility variables pin NVIDIA or ROCm workers to their selected devices.
+Each worker generates three samples at identical generation settings. The median
+reported generation tokens/second determines roles: the fastest deployed
+model/card pair is **Master**, then **Slave-1**, **Slave-2**, etc. With different
+models these are deployment throughput comparisons, not hardware-only benchmarks.
+Benchmark settings are 96 generated tokens, temperature 0, seed 42; context is the
+configured context. Roles and measured rates appear in `/status`.
+
+Detection checks CPU affinity/container quotas, available RAM, free disk, GPU free
+VRAM, and NVIDIA compute capability/driver compatibility. The catalog uses weight
+size plus runtime/context headroom. These are estimates: startup also checks actual
+quantization via `/api/show` and GPU residency via `/api/ps`; a failed load or CPU
+spill stops startup. For spanning, visibility and the spread scheduler request
+placement across cards; per-card layer placement remains Ollama's responsibility.
+Inspect worker logs and vendor tools to confirm the final distribution.
+
+GGUF Q4_K_M/Q8_0 and floating weights are the baseline format policy for supported
+CUDA/Metal devices and CPU inference. Unknown GPU runtimes and unknown weight
+formats are excluded. AMD/Intel devices are detected conservatively; they need an
+explicit local verification profile before being offered. Special formats such as
+MXFP4 also require local verification. A card's lack of native INT4 tensor cores
+alone does not mean GGUF quantized weights cannot run: the runtime kernels matter.
+
+```json
+{
+  "GPU-REPLACE-WITH-DETECTED-ID": {
+    "formats": ["F16", "Q4_K_M", "Q8_0"],
+    "runtime_index": "0",
+    "evidence": "Replace with the installed runtime/driver and successful local model test"
+  }
+}
+```
+
+Save a verified profile locally and pass `--gpu-profile profile.json` to setup and
+later starts. Do not list a format that the installed runtime/card has not run.
+On AMD/Intel use the detected PCI ID. ROCm ordinals are mapped from `rocm-smi`
+PCI bus data when available; otherwise provide a verified `runtime_index`. Intel
+Vulkan also needs a verified Vulkan ordinal in `runtime_index`. Other
+accelerators remain unavailable until their detection/visibility integration is
+added. Windows automatic GPU discovery currently covers NVIDIA; Apple silicon
+uses shared RAM. Refresh setup after driver, runtime or hardware changes.
+
+## Conversations and background agents
+
+Normal messages stream from the Master. `/task instructions` starts a background
+job on the first Slave (or the Master for a single-model deployment), with a
+snapshot of the current conversation. `/task @node-2 instructions` selects a worker.
+The Master can call `delegate` itself, await the Slave's result, and incorporate it
+into its answer. Slaves can search with permission but cannot recursively delegate.
+Every child job has its own retained conversation and result.
+
+| Terminal command | Action |
+| --- | --- |
+| `/status` | Running models, roles, measured rates, permissions and manifest update state |
+| `/jobs` | Recent job states/results |
+| `/watch ID` | Replay and stream a job; Ctrl+C detaches without cancelling it |
+| `/new [title]` | Start another persistent conversation |
+| `/sessions`, `/session ID`, `/history` | Browse retained conversations |
+| `/search query` | Ask the model to request a satellite search |
+| `/approve ID`, `/deny ID` | Respond to one model's pending search request |
+| `/catalog`, `/update` | Inspect the manifest or start an asynchronous refresh |
+| `/help`, `/quit` | Help or disconnect |
+
+Native tool calls are used where `/api/show` advertises tool support. Other models
+can request the same tools through a JSON text protocol; their reliability depends
+on instruction following. There is no arbitrary model-generated shell execution.
+
+SQLite in WAL mode owns conversations, internal reasoning/tool messages, token
+events, approvals and jobs. Every token event is committed on the server, so closing
+Teletype while a reply streams loses no captured output. Reconnect uses the API,
+never a new inference session. Active jobs survive terminal disconnection; a
+**server process restart** marks unfinished jobs `interrupted` and expires pending
+permissions. It retains their logs and requires explicit resubmission, avoiding
+silent duplicate searches or actions. Generation context retains recent complete
+turns within an estimated character budget; the full archive remains in SQLite.
+
+The control API is loopback-only with a local bearer token and rejects browser
+Origin headers. Treat the local user account and its worker ports as trusted.
+There is no external network API to expose by default.
+
+## Satellite search
+
+From the model machine, deploy the third program to the existing SSH account:
+
+```sh
+scp satellite.py gnat@satellite:~/satellite.py
+ssh gnat@satellite 'python3 satellite.py --help'
+```
+
+The model machine uses its existing SSH keys and known-host entry. Search invokes:
+
+```sh
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 \
+  gnat@satellite python3 satellite.py --stdio
+```
+
+The server sends a JSON search query over stdin only **after** the user approves
+that individual model's query in Teletype. A denial, a 15-minute timeout, or failed
+SSH does not fall back to direct Internet search. There is no idle SSH tunnel,
+satellite listener or arbitrary URL-fetch endpoint. Both Master and Slaves use the
+same permission gate. Pending requests stay on the server when Teletype closes.
+
+The satellite fetches DuckDuckGo HTML search results by default. Some providers
+block automation; alternatively set `SATELLITE_SEARXNG_URL` in the satellite's
+noninteractive SSH environment to a SearXNG instance that enables JSON output.
+Returned titles, URLs and snippets go back to the requesting model as untrusted
+source data. Only the query is forwarded, not conversation history. HTTP requests
+originate on the satellite, with no forwarded client address; this changes egress
+IP and does not promise anonymity to the search provider.
+
+Model downloads and explicit manifest polling are separate user-requested network
+operations on the model machine. The satellite is reserved for reasoning searches.
+Ollama cloud inference and built-in cloud search are disabled on managed workers.
+
+## Model manifest and updates
+
+The checked-in snapshot includes explicit quantizations across Qwen, Gemma, Llama,
+DeepSeek, Phi, Mistral, OLMo and gpt-oss. Model-page source/license links, approximate
+weight sizes and check dates are retained. Review each model's own license terms.
+"Open weights" does not imply a common redistribution or commercial-use license.
+
+```sh
+python3 halServer.py catalog
+python3 halServer.py manifest-update
+python3 halServer.py manifest-update --family qwen3.8 --family gemma4
+```
+
+Updates discover families from the current Ollama library (including linked library
+pages), read their local tags and sizes, and inspect small registry configuration
+blobs to resolve default-tag quantizations. They do not download weights. Cloud,
+MLX, unknown-quantization and unsupported-format entries cannot be selected. Setup
+filters candidates by the selected cards, RAM, disk and context before download.
+Embedding/reranking families are excluded from this chat catalog. `/catalog` in
+Teletype is the complete stored inventory, not the hardware-filtered chooser.
+
+This is an **Ollama-compatible catalog**, not an exhaustive index of every open
+weight on the Internet. HTML layout changes, provider failures and scan boundaries
+are reported in manifest metadata. Updates are atomic and retain prior entries
+on partial failure; there is no guarantee a retained remote tag still exists.
+Automatic polling is opt-in and only refreshes metadata; installation remains an
+explicit setup choice. Runtime/model architecture compatibility is ultimately
+verified when Ollama loads the selected model.
+
+## Verification
 
 ```sh
 python3 -m unittest discover -s tests -v
+# Exercise the actual detached service and terminal with a deterministic fixture:
+python3 halServer.py start --demo --state-dir /tmp/hal-demo
+python3 teletype.py --state-dir /tmp/hal-demo
+python3 halServer.py stop --state-dir /tmp/hal-demo
 ```
 
-Tests use a mock API; no Ollama server, model download, or GPU is required.
+Demo replies say `DEMO: no model inference` explicitly. Use a separate state
+directory so demo configuration does not replace a real allocation.
+
+The tests cover the original streaming/error protocol, hardware filtering,
+three-card role selection, model pull behavior, durable history, task isolation,
+reconnection, delegation, approval/denial/expiry, SSH transport and satellite
+parsing. They use local HTTP and scripted inference/search fixtures.
+
+Optional terminal-transcript PNG regeneration on Linux needs Pillow:
+
+```sh
+python3 tests/capture_evidence.py
+```
+
+See [the execution report](docs/verification.md) and its two terminal screenshots.
+This environment has no Ollama, GPUs, or accessible satellite; real-weight
+throughput, vendor placement and satellite egress have not been tested here.
+
+## Reference documentation
+
+- [Ollama GPU support](https://docs.ollama.com/gpu)
+- [Memory, scheduling, keep-alive and local-only mode](https://docs.ollama.com/faq)
+- [Chat and tool-call API](https://docs.ollama.com/api/chat)
+- [Loaded model placement](https://docs.ollama.com/api/ps)
+- [Scheduler/visibility environment variables](https://github.com/ollama/ollama/blob/main/envconfig/config.go)
+- [Current model library](https://ollama.com/library)

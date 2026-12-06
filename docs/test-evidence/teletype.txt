@@ -1,0 +1,40 @@
+$ python3 teletype.py --state-dir TEMP
+╔══════════════════════════════════════════════════════════╗
+║  T E L E T Y P E   /   H A L   M A I N F R A M E          ║
+╚══════════════════════════════════════════════════════════╝
+halServer ONLINE | DEMO — no inference
+  Master    demo-1 | DEMO-fixture | CPU / fixture | 0 tok/s
+  Manifest update: idle
+CONNECTED | conversation f6ade5041602 | /help
+Recent transcript restored. /history replays the full conversation.
+
+TTY> Remember this conversation across terminal restarts.
+HAL [1c8d2fc36adc]> [DEMO: no model inference] Message received. History and tasks live in halServer.
+
+TTY> /task Produce an independent second-pass review.
+Background task dc4d251f0629 on demo-1; safe to close this terminal.
+
+TTY> /quit
+DISCONNECTED | halServer retains all conversations and tasks.
+
+$ python3 teletype.py --state-dir TEMP   # reopen
+╔══════════════════════════════════════════════════════════╗
+║  T E L E T Y P E   /   H A L   M A I N F R A M E          ║
+╚══════════════════════════════════════════════════════════╝
+halServer ONLINE | DEMO — no inference
+  Master    demo-1 | DEMO-fixture | CPU / fixture | 0 tok/s
+  Manifest update: idle
+  Active task dc4d251f0629 | demo-1 | running | /watch dc4d251f0629
+CONNECTED | conversation f6ade5041602 | /help
+USER> Remember this conversation across terminal restarts.
+ASSISTANT> [DEMO: no model inference] Message received. History and tasks live in halServer.
+Recent transcript restored. /history replays the full conversation.
+
+TTY> /jobs
+dc4d251f0629 | demo-1 | completed | Produce an independent second-pass review.
+  [DEMO: no model inference] Message received. History and tasks live in halServer.
+1c8d2fc36adc | demo-1 | completed | Remember this conversation across terminal restarts.
+  [DEMO: no model inference] Message received. History and tasks live in halServer.
+
+TTY> /quit
+DISCONNECTED | halServer retains all conversations and tasks.
