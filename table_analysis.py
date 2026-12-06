@@ -249,15 +249,17 @@ def _decimal_text(value):
 
 class Metric:
     def __init__(self):
-        self.count=self.missing=self.invalid=self.uncached=0
+        self.present=self.count=self.missing=self.invalid=self.uncached=0
         self.total=Decimal(0);self.minimum=self.maximum=None
 
-    def add(self,value,uncached=False,strict=False):
+    def add(self,value,uncached=False,strict=False,numeric=True):
         if uncached:self.uncached+=1
         if _blank(value):
             self.missing+=1
-            if uncached and strict:raise ValueError('A formula has no cached value; recalculate the workbook or use on_invalid=skip')
+            if uncached and strict:raise ValueError('An uncached formula has no cached value; recalculate the workbook or use on_invalid=skip')
             return
+        self.present+=1
+        if not numeric:return
         number=_number(value)
         if number is None:
             self.invalid+=1
@@ -268,6 +270,7 @@ class Metric:
         self.maximum=number if self.maximum is None else max(self.maximum,number)
 
     def result(self,op):
+        if op=='count':return self.present
         if not self.count:return None
         if op=='mean':
             with localcontext() as context:
@@ -292,6 +295,8 @@ def analyze(path,query,options):
             if any(name not in indexes for name in required):raise ValueError('Unknown column; use describe to inspect exact names: '+', '.join(columns))
             operation=query['operation'];limit=query.get('limit',20);export=query.get('export')
             groups=query.get('group_by',[]);specs=query.get('metrics') or [{'op':'count','as':'rows'}]
+            metric_columns=dict.fromkeys(s.get('column') for s in specs)
+            numeric_columns={s['column'] for s in specs if s['op']!='count'}
             aliases=[s.get('as',s['op']+('_'+s['column'] if 'column' in s else '')) for s in specs]
             if len(set(groups+aliases))!=len(groups+aliases):raise ValueError('Metric aliases must be unique and differ from grouping columns')
             output_columns=groups+aliases if operation=='aggregate' else query.get('columns',columns)
@@ -334,14 +339,12 @@ def analyze(path,query,options):
                         identity=tuple((type(v).__name__,v) for v in key)
                         if identity not in states:
                             if len(states)>=options.get('table_max_groups',1000):raise ValueError('Group limit exceeded; narrow filters or grouping columns')
-                            states[identity]=(key,[Metric() if s['op']!='count' else 0 for s in specs])
-                        data=states[identity][1]
-                        for i,s in enumerate(specs):
-                            index=indexes[s['column']] if 'column' in s else None
-                            if s['op']=='count':
-                                if index in uncached and strict:raise ValueError('Count column has an uncached formula; recalculate or use on_invalid=skip')
-                                data[i]+=int(index is None or not _blank(row[index]))
-                            else:data[i].add(row[index],index in uncached,strict)
+                            states[identity]=(key,{column:Metric() for column in metric_columns})
+                        # Sum/mean/min/max/count of the same column share one scan
+                        # and one decimal parse. Count-only columns need no parse.
+                        for column,state in states[identity][1].items():
+                            index=indexes[column] if column is not None else None
+                            state.add(1 if index is None else row[index],index in uncached,strict,column in numeric_columns)
                     else:
                         values=[row[indexes[c]] for c in output_columns]
                         if export:
@@ -369,13 +372,13 @@ def analyze(path,query,options):
             else:
                 if operation=='aggregate':
                     for number,(key,data) in enumerate(states.values()):
-                        selected.append((number,list(key)+[d if s['op']=='count' else d.result(s['op']) for s,d in zip(specs,data)]))
-                    if not selected and not groups:selected=[(0,[0 if s['op']=='count' else None for s in specs])]
+                        selected.append((number,list(key)+[data[s.get('column')].result(s['op']) for s in specs]))
+                    if not selected and not groups:selected=[(0,[Metric().result(s['op']) for s in specs])]
                     if sorts:selected.sort(key=cmp_to_key(compare_rows))
-                    result['metric_quality']={alias:{'missing':sum(d[i].missing for _,d in states.values()),
-                        'excluded_nonnumeric':sum(d[i].invalid for _,d in states.values()),
-                        'uncached_formulas':sum(d[i].uncached for _,d in states.values())}
-                        for i,(s,alias) in enumerate(zip(specs,aliases)) if s['op']!='count'}
+                    result['metric_quality']={alias:{'missing':sum(d[s['column']].missing for _,d in states.values()),
+                        'excluded_nonnumeric':sum(d[s['column']].invalid for _,d in states.values()),
+                        'uncached_formulas':sum(d[s['column']].uncached for _,d in states.values())}
+                        for s,alias in zip(specs,aliases) if s['op']!='count'}
                 result['rows']=[row for _,row in selected[:limit]]
                 result['source_rows']=[number for number,_ in selected[:limit]] if operation=='select' else []
                 result['result_rows']=totals['rows_matched'] if operation=='select' else len(selected)

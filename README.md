@@ -105,8 +105,8 @@ python3 -m unittest discover -s tests -v
 python3 tests/benchmark_runtime.py --baseline-ref main
 ```
 
-[Current test output](docs/test-evidence/tables-diagrams-unittest.txt) and
-[before/after overhead measurements](docs/test-evidence/optimization-benchmarks.json)
+[Current test output](docs/test-evidence/reduction-unittest.txt) and
+[before/after overhead measurements](docs/test-evidence/reduction-benchmarks.json)
 use local services and model fixtures. Real models/GPUs, native desktop dialogs and
 public search egress need target-machine validation.
 

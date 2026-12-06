@@ -1,0 +1,105 @@
+{
+  "python": "3.12.16",
+  "baseline_commit": "7152af07098c847b6d2d86e822e99b85ba64d090",
+  "note": "Synthetic local overhead, no inference or internet. Times vary by machine.",
+  "before": {
+    "runtime_source": {
+      "files": 12,
+      "lines": 5522,
+      "statements": 4858,
+      "bytes": 298504
+    },
+    "token_logging": {
+      "chunks": 1000,
+      "transactions": 25,
+      "ms": 81.817
+    },
+    "history_context": {
+      "stored_messages": 4005,
+      "loaded_messages": 5,
+      "ms": 0.542
+    },
+    "attachment_context": {
+      "selects": 5,
+      "attachment_chars": 6272000,
+      "files": 32,
+      "ms": 36.002
+    },
+    "background_snapshot": {
+      "messages": 200,
+      "database_scopes": 211,
+      "ms": 675.244
+    },
+    "table_metrics": {
+      "rows": 20000,
+      "metrics": 5,
+      "groups": 20,
+      "ms": 260.84
+    },
+    "web_context_shaping": {
+      "input_chars": 64880,
+      "budget": 2400,
+      "ms": 8.881
+    },
+    "client_formatting": {
+      "chunks": 100000,
+      "ms": 130.837
+    },
+    "same_origin_crawls": {
+      "http_fetches": 4,
+      "robots_fetches": 1,
+      "dns_lookups": 3,
+      "requests": 3
+    }
+  },
+  "after": {
+    "runtime_source": {
+      "files": 12,
+      "lines": 5472,
+      "statements": 4812,
+      "bytes": 296073
+    },
+    "token_logging": {
+      "chunks": 1000,
+      "transactions": 25,
+      "ms": 78.033
+    },
+    "history_context": {
+      "stored_messages": 4005,
+      "loaded_messages": 5,
+      "ms": 0.359
+    },
+    "attachment_context": {
+      "selects": 5,
+      "attachment_chars": 6272000,
+      "files": 32,
+      "ms": 43.015
+    },
+    "background_snapshot": {
+      "messages": 200,
+      "database_scopes": 12,
+      "ms": 18.871
+    },
+    "table_metrics": {
+      "rows": 20000,
+      "metrics": 5,
+      "groups": 20,
+      "ms": 132.25
+    },
+    "web_context_shaping": {
+      "input_chars": 64880,
+      "budget": 2400,
+      "ms": 0.244
+    },
+    "client_formatting": {
+      "chunks": 100000,
+      "ms": 111.267
+    },
+    "same_origin_crawls": {
+      "http_fetches": 4,
+      "robots_fetches": 1,
+      "dns_lookups": 3,
+      "requests": 3
+    }
+  }
+}

@@ -15,7 +15,7 @@ from PIL import Image
 from teletype import (Client, Terminal, append_window_text, artifact_filename,
                       drain_render_events, is_image_artifact, upload_filetypes,
                       submit_composer, take_composer)
-from teletype_config import Config, DEFAULT_PATH, validate
+from teletype_config import Config, DEFAULT_PATH, printable, validate
 
 
 def response(data):
@@ -28,6 +28,11 @@ def connection(state,port=1234,token='secret'):
 
 
 class ConnectionTests(unittest.TestCase):
+    def test_printable_preserves_visible_text_and_layout_without_terminal_controls(self):
+        controls=''.join(chr(i) for i in (*range(9),*range(11,32),*range(127,160)))
+        self.assertEqual(printable('Café\t図\n'+controls,{'symbols':{'unicode':True}}),'Café\t図\n')
+        self.assertEqual(printable('Café\t図\n'+controls,{'symbols':{'unicode':False}}),'Cafe\t?\n')
+
     def test_unchanged_credentials_are_read_once_and_atomic_restart_is_detected(self):
         with tempfile.TemporaryDirectory() as temp:
             state=Path(temp);connection(state);client=Client(state)

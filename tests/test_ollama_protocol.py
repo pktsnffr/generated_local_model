@@ -12,7 +12,7 @@ import threading
 import unittest
 from unittest import mock
 
-from halServer import OllamaClient, OllamaError
+from halServer import OllamaClient, OllamaError, RuntimeClient
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -187,3 +187,12 @@ class ClientTests(unittest.TestCase):
                 with ollama_server(pulls=[(status, body)]) as server:
                     with self.assertRaises(OllamaError):
                         list(OllamaClient(server["host"]).pull_model("alpha:latest"))
+
+    def test_runtime_stream_keeps_final_content_tools_and_rejects_protocol_errors(self):
+        final={'message':{'content':'Final answer','tool_calls':[{'function':{'name':'read_attachments','arguments':{'query':'budget'}}}]},'done':True}
+        with ollama_server(responses=[(200,b'\n'+ndjson(final))]) as server:
+            self.assertEqual(list(RuntimeClient(server['host']).stream('alpha',[])),[final])
+        for body in (b'',b'invalid\n',ndjson([]),ndjson({'message':{'content':3},'done':True}),
+                     ndjson({'message':{'content':'partial'},'done':1})):
+            with self.subTest(body=body),ollama_server(responses=[(200,body)]) as server,self.assertRaises(OllamaError):
+                list(RuntimeClient(server['host']).stream('alpha',[]))

@@ -117,7 +117,7 @@ def validate_uploads(value):
         raise ValueError(label + '.spreadsheet_parser must be openpyxl or docling')
     if value['docling_artifacts_path'] is not None:
         _text(value['docling_artifacts_path'], 1, 4096, label + '.docling_artifacts_path')
-    return copy.deepcopy(value)
+    return value
 
 
 def validate_images(value):
