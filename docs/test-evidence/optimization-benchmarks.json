@@ -1,0 +1,61 @@
+{
+  "python": "3.12.16",
+  "baseline_commit": "b98473fced134dad36c88a64df5ebe6792d84987",
+  "note": "Synthetic local overhead, no inference or internet. Times vary by machine.",
+  "before": {
+    "token_logging": {
+      "chunks": 1000,
+      "transactions": 1000,
+      "ms": 2244.05
+    },
+    "history_context": {
+      "stored_messages": 4005,
+      "loaded_messages": 4005,
+      "ms": 18.734
+    },
+    "attachment_context": {
+      "selects": 67,
+      "attachment_chars": 18816000,
+      "files": 32,
+      "ms": 75.696
+    },
+    "client_formatting": {
+      "chunks": 100000,
+      "ms": 1315.616
+    },
+    "same_origin_crawls": {
+      "http_fetches": 6,
+      "robots_fetches": 3,
+      "dns_lookups": 9,
+      "requests": 3
+    }
+  },
+  "after": {
+    "token_logging": {
+      "chunks": 1000,
+      "transactions": 25,
+      "ms": 58.068
+    },
+    "history_context": {
+      "stored_messages": 4005,
+      "loaded_messages": 5,
+      "ms": 0.341
+    },
+    "attachment_context": {
+      "selects": 5,
+      "attachment_chars": 6272000,
+      "files": 32,
+      "ms": 37.365
+    },
+    "client_formatting": {
+      "chunks": 100000,
+      "ms": 113.845
+    },
+    "same_origin_crawls": {
+      "http_fetches": 4,
+      "robots_fetches": 1,
+      "dns_lookups": 3,
+      "requests": 3
+    }
+  }
+}

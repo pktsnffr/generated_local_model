@@ -2,7 +2,8 @@
 
 ## Attach a file or directory
 
-Install `requirements-documents.txt` on the model host. In Teletype:
+Base requirements support source/text, CSV and XLSX. Install
+`requirements-documents.txt` for Docling documents/OCR and native drag/drop. In Teletype:
 
 ```text
 /upload "/home/gnat/Documents/report.pdf"
@@ -39,8 +40,8 @@ available, and interrupted files can be uploaded again.
 | Input | Processing |
 | --- | --- |
 | PDF, DOCX, PPTX | Docling Markdown plus structured document export |
-| XLSX | Docling, or openpyxl when unavailable; sheet names, formula text and cached values |
-| CSV, TSV, JSON, TXT, Markdown | Bounded local text/tabular normalization |
+| XLSX | openpyxl by default; sheet names, formula text and cached values; optional Docling |
+| Source/build files, CSV, TSV, JSON, TXT, Markdown | Bounded data-only text/tabular normalization |
 | PNG, JPEG, WebP, TIFF, BMP | EXIF orientation normalization, size-limited PNG for vision, optional Docling OCR |
 
 Docling runs in a separate CPU subprocess with remote model services disabled.
@@ -51,11 +52,14 @@ recalculated; an absent cached value is not presented as a computed result.
 Directories skip hidden entries, unsupported files and symlinks. Selecting a
 symlink root is rejected. Archives supplied as standalone ZIPs are not accepted.
 
-Default limits in `STATE/upload_settings.json` are 16 MiB/file, 32 active files per
+Default limits in the `uploads` section of `STATE/server.json` are 16 MiB/file, 32 active files per
 conversation, 64 MiB/client batch, 200,000 extracted characters/file, and 120 seconds
 per conversion. XLSX/CSV fallback readers inspect at most 1,000 rows and 100 columns.
 Images are limited to 25 million pixels and normalized to a 1,536-pixel long edge.
 The current model receives at most four normalized images per prompt.
+`uploads.spreadsheet_parser` selects `openpyxl` (default) or `docling`. The default
+avoids loading document models for already structured spreadsheets. Empty padding
+is omitted; row/column/text truncation remains visible in conversion metadata.
 
 OCR/layout models must be available locally by default. For example:
 
@@ -64,7 +68,7 @@ python3 -m pip install -r requirements-documents.txt
 docling-tools models download --output-dir /absolute/path/docling-models
 ```
 
-Set `docling_artifacts_path` in `STATE/upload_settings.json` to that directory and
+Set `docling_artifacts_path` in the `uploads` section of `STATE/server.json` to that directory and
 restart halServer. Alternatively set `allow_model_downloads=true` to permit first-use
 model downloads. Missing Docling models fail document conversion with an error;
 image originals still remain usable by a vision model when OCR is unavailable.
@@ -76,6 +80,38 @@ single prompt. Ask about a named file or detach unrelated files for focused work
 The full parsed result is stored in the snapshot's `parsed.json`; the event log
 records which excerpts and image references were used. Attachment content is
 labeled untrusted data in the model context.
+The harness caches unchanged excerpts within a turn and successful observations
+for the same immutable images/question. Both caches are bounded and reset on restart.
+
+## Generate downloadable files
+
+Ask for the desired file in an ordinary prompt. The model can call `create_artifact`
+after using attachment/web evidence, and Teletype downloads the returned file.
+The same private registry and authenticated endpoint serve these files and PNGs.
+
+| Output | Structured tool arguments |
+| --- | --- |
+| Source, Markdown, text | `name`, `text` |
+| JSON | `name`, `data` |
+| CSV | `name`, `rows` |
+| DOCX | `name`, `document: {title?, blocks: [...]}` |
+| XLSX | `name`, `sheets: [{name, rows}]` |
+
+DOCX blocks are headings, paragraphs or tables; generated documents include basic
+styles. XLSX outputs include sheet names, header formatting and a frozen first row.
+Cells contain literal values, including formula-like strings; no code, macros or
+formulas execute. This is file rendering, not a calculation engine or code sandbox.
+
+Creation is bounded to 2 MiB of structured arguments, 50,000 cells, 10,000 rows,
+100 columns and 16 sheets; files are limited to 16 MiB. Metadata includes filename,
+MIME type, size, timestamp and SHA-256. Incomplete creation is never published.
+Names cannot contain directories or reserved filesystem names. Word/Excel output
+uses the standard library and the existing openpyxl dependency.
+
+Files appear as `FILE>` paths in the CLI and folder links in the native window.
+PNG output also has image previews. Reconnect reuses downloaded files after size/hash
+verification; modified local copies are replaced from the immutable server snapshot.
+Use a different copy for edits you want to retain. File references remain in history.
 
 ## Chat and vision models
 
@@ -95,7 +131,7 @@ Ollama's actual `/api/show` capabilities determine which workers can see images.
 ## Image generation
 
 Install `requirements-images.txt` in the same Python environment used by halServer.
-On first start, it creates `STATE/image_generation.json`. Enable it, select a model
+On first start, it creates the `images` section of `STATE/server.json`. Enable it, select a model
 and `cpu`, `mps` or `cuda:N`, then restart halServer. The default SD-Turbo template
 uses 512×512, one step and guidance 0; other models may need different settings.
 See the [SD-Turbo model card](https://huggingface.co/stabilityai/sd-turbo) and the
@@ -145,5 +181,6 @@ Docling and Diffusers adapter calls use fixtures because their packages/model
 weights are unavailable here. GPU unload/reload uses mocked Ollama responses;
 no real image synthesis or native desktop drag-and-drop is claimed by these tests.
 The existing ZeroMQ/local HTTP integration tests remain part of the suite.
-The [current 105-test run](test-evidence/context-workflows-unittest.txt) adds
-ordinary-prompt research, upload requests, pending-file snapshots and focused vision/retrieval.
+The [current integrated run](test-evidence/optimization-unittest.txt) covers
+ordinary-prompt research, upload requests, snapshot/retrieval behavior, artifact
+downloads/reconnect, real DOCX parsing and XLSX round trips.

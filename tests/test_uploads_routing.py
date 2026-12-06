@@ -19,11 +19,12 @@ from urllib import request,error
 from PIL import Image
 from openpyxl import Workbook
 import attachments
-import image_backend
+import model_routing as image_backend
+from server_config import defaults
 from model_routing import ImageManager,image_intent
 from teletype import Terminal,Client
 from teletype_config import Config,DEFAULT_PATH
-from teletype_window import dropped_files
+from teletype import dropped_files
 from tests.test_hal import service,node,Scripted,answer,call,finished,until,ROOT
 
 
@@ -42,12 +43,12 @@ def fake_image(request,folder,env):
     return {'model':request['options']['model'],'seed':request['seed']}
 
 
-def image_options(): return json.loads((ROOT/'image_generation.json').read_text())
+def image_options(): return defaults()['images']
 
 
 class AttachmentTests(unittest.TestCase):
     def test_file_directory_selection_rejects_symlinks_and_bounds_batches(self):
-        limits=json.loads((ROOT/'upload_settings.json').read_text())
+        limits=defaults()['uploads']
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);(root/'a.csv').write_text('x,y\n1,2');(root/'a.bin').write_bytes(b'bad')
             (root/'.hidden.txt').write_text('private');(root/'link.txt').symlink_to(root/'a.csv')
@@ -105,7 +106,7 @@ class AttachmentTests(unittest.TestCase):
             with self.assertRaises(ValueError): client.call('/uploads',{'session':'missing','name':'a.txt','data':encoded(b'x')})
 
     def test_spreadsheet_preprocessing_keeps_sheet_names_and_formulas(self):
-        options=json.loads((ROOT/'upload_settings.json').read_text())
+        options=defaults()['uploads']
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)/'sales.xlsx';book=Workbook();sheet=book.active;sheet.title='Sales'
             sheet.append(['Revenue',42]);sheet.append(['Total','=B1*2']);book.save(path);book.close()
@@ -128,7 +129,7 @@ class AttachmentTests(unittest.TestCase):
         modules['docling.datamodel.pipeline_options'].PdfPipelineOptions=lambda:SimpleNamespace()
         modules['docling.datamodel.accelerator_options'].AcceleratorOptions=lambda **kw:kw
         modules['docling.datamodel.accelerator_options'].AcceleratorDevice=SimpleNamespace(CPU='cpu')
-        options=json.loads((ROOT/'upload_settings.json').read_text())
+        options=defaults()['uploads']
         with patch.dict(sys.modules,modules):
             text,structure=attachments.docling_convert(Path('/selected/report.pdf'),options)
         self.assertEqual(text,'Table: 42');self.assertEqual(structure['tables'][0]['value'],42)
@@ -136,7 +137,7 @@ class AttachmentTests(unittest.TestCase):
         self.assertEqual(converter.convert.call_args.kwargs['max_num_pages'],100)
 
     def test_image_preprocessing_preserves_vision_input_when_ocr_missing(self):
-        options=json.loads((ROOT/'upload_settings.json').read_text())
+        options=defaults()['uploads']
         with tempfile.TemporaryDirectory() as temp:
             source=Path(temp)/'photo.png';Image.new('RGB',(2000,1000)).save(source)
             with patch.object(attachments,'docling_convert',side_effect=ValueError('OCR cache unavailable')):
@@ -277,7 +278,7 @@ class ImageRoutingTests(unittest.TestCase):
         with service(clients={'node-1':Scripted([])}) as (_,client,_):
             sid=client.call('/sessions',{})['id'];job=client.call('/jobs',{'session':sid,'prompt':'Create a picture of Mars'})
             result=finished(client,job['id'])
-            self.assertEqual(result['state'],'failed');self.assertIn('image_generation.json',result['error'])
+            self.assertEqual(result['state'],'failed');self.assertIn('server.json',result['error'])
 
     def test_diffusers_worker_passes_offline_safe_weight_options_and_seed(self):
         pipeline=Mock();pipeline.return_value=SimpleNamespace(images=[Image.new('RGB',(512,512))],nsfw_content_detected=None)

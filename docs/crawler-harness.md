@@ -41,20 +41,22 @@ halServer normally, then open Teletype. Use `/status` to see crawler readiness.
 searches and page reads. A new prompt or delegated job needs a new decision.
 Set `web_permission` to `allow` for automatic
 browsing without permission prompts, or `deny` to prevent crawler calls. This
-setting is in `STATE/harness.json`; restart halServer to apply harness edits.
+setting is in the `harness` section of `STATE/server.json`; restart halServer to apply harness edits.
 Teletype's appearance config is separate and reloads without a restart.
 
 ## Harness settings
 
-The checked-in `harness.json` is the default template. First start copies it into
-`~/.local/state/halServer/harness.json` unless another state directory is selected.
-`--harness-config PATH` selects a specific file; `/status` exposes the active path.
+The checked-in `server.json` supplies defaults. First use creates
+`~/.local/state/halServer/server.json`, migrating legacy files without changing them.
+Harness options live inside its `harness` section. `--harness-config PATH` remains
+an explicit legacy-format override; `/status` exposes the active path.
 
 | Option | Purpose |
 | --- | --- |
 | `enabled` | Enable web tools and normal-startup satellite checks |
 | `web_permission` | `ask`, `allow`, or `deny` |
 | `max_tool_rounds` | Maximum model tool iterations per turn (1–16) |
+| `max_parallel_jobs_per_model` | Bounded overlapping jobs, default 4 (1–16); inference remains serialized per model |
 | `upload_timeout_seconds` | Maximum upload-selection or preprocessing wait (1–3600; default 900); inherited by older configs |
 | `max_pages` | Attempted pages per crawl (1–5), including failures |
 | `max_chars_per_page` | Maximum extracted text per page (200–12000) |
@@ -69,6 +71,11 @@ Full crawler results remain archived even when context text is shortened. The
 model instructions identify pages as untrusted evidence, request source-ID/URL
 citations, and prohibit claiming a fetch succeeded when it failed. This is a tool
 harness, not a guarantee of factual answers from any particular local model.
+
+`web_crawl` accepts either `url` or a bounded `urls` list. A batch can read several
+documentation pages in one tool round, still respecting `max_pages`. Model-facing
+source IDs include job/round prefixes so retained research does not confuse two
+different pages both originally named `S1` by the RPC.
 
 ## Startup and deployment
 
@@ -178,6 +185,10 @@ ports 80/443. Byte limits, page attempts, redirect limits, depth, concurrency an
 an overall crawl budget bound work. DNS resolution follows the OS resolver timeout.
 It does not run site JavaScript, authenticate to websites, solve CAPTCHAs or parse
 PDFs. Search providers can block automation; SearXNG JSON is an optional alternative.
+Robots rules are shared across authorized RPCs for five minutes, bounded to 128
+origins, with a single in-flight fetch per origin. Every page/redirect still gets a
+public-address check. Its verified address is reused for that page and same-origin
+robots fetch. The parser preserves paragraphs, code indentation and table cells.
 
 ## Appearance config
 
@@ -196,7 +207,7 @@ emulator controls its own font/colors, so use the native window for those settin
 
 ## Verification
 
-**105 tests passed.** See [current automated output](test-evidence/context-workflows-unittest.txt).
+See [current automated output](test-evidence/optimization-unittest.txt).
 The suite exercises actual CURVE-encrypted ZeroMQ TCP messages, local HTTP pages,
 HTML extraction, robots restrictions, redirects, private-target rejection, bounded
 context injection, full evidence retention, concurrent RPCs, health reuse,

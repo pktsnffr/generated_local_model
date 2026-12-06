@@ -19,14 +19,15 @@ from urllib.parse import urlsplit
 import zmq
 import crawler_transport as transport
 from Harness import Harness, validate_settings
+from server_config import defaults as server_defaults
 import satellite
 from teletype_config import Config, DEFAULT_PATH, validate
-from teletype_window import apply_style
+from teletype import apply_style
 from tests.test_hal import service, node, Scripted, answer, until, finished, ROOT
 
 
 def defaults():
-    return json.loads((ROOT/'harness.json').read_text())
+    return server_defaults()['harness']
 
 
 def record(text='A measured fact about gravity.'):
@@ -236,7 +237,7 @@ class HarnessTests(unittest.TestCase):
             tool=next(msg for msg in model.calls[0][1] if msg['role']=='tool')
             evidence=json.loads(tool['content'])
             self.assertIn('gravity',evidence['sources'][0]['text'])
-            self.assertEqual(evidence['sources'][0]['source_id'],'S1')
+            self.assertRegex(evidence['sources'][0]['source_id'],r'^[0-9a-f]{12}\.R1\.S1$')
             self.assertIn('untrusted',model.calls[0][1][0]['content'])
             events=app.db.rows("SELECT * FROM events WHERE kind='web_result'")
             self.assertEqual(len(events),1)

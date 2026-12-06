@@ -41,8 +41,8 @@ def answer(text):
     return [{"message": {"content": text}, "done": True}]
 
 
-def call(name, **kwargs):
-    return [{"message": {"content": "", "tool_calls": [{"function": {"name": name, "arguments": kwargs}}]}, "done": True}]
+def call(tool_name, **kwargs):
+    return [{"message": {"content": "", "tool_calls": [{"function": {"name": tool_name, "arguments": kwargs}}]}, "done": True}]
 
 
 @contextmanager

@@ -17,7 +17,11 @@ def validate(value):
         value=copy.deepcopy(value)
         value.setdefault('attachments',{'drag_and_drop':True,'preview_images':True,'download_dir':None})
     if not isinstance(value,dict) or set(value)!=expected:
-        raise ValueError('Missing or unknown Teletype options')
+        if not isinstance(value,dict): raise ValueError('Teletype configuration must be a JSON object')
+        missing=', '.join(sorted(expected-set(value)))
+        unknown=', '.join(sorted(set(value)-expected))
+        raise ValueError('Invalid Teletype options'+('; missing: '+missing if missing else '')+
+                         ('; unknown: '+unknown if unknown else ''))
     for key,keys in [('font',{'family','size','weight'}),('colors',{'background','foreground','accent'}),
                      ('symbols',{'enabled','unicode'}),('window',{'title','width','height'})]:
         if not isinstance(value[key],dict) or set(value[key])!=keys:
@@ -67,6 +71,17 @@ class Config:
     def snapshot(self):
         with self.lock: return copy.deepcopy(self.value)
 
+    def setting(self,*keys):
+        """Read a small setting without copying unrelated fonts/window options."""
+        with self.lock:
+            value=self.value
+            for key in keys: value=value[key]
+            return copy.deepcopy(value)
+
+    def render(self,text):
+        with self.lock: unicode_enabled=self.value['symbols']['unicode']
+        return printable(text,{'symbols':{'unicode':unicode_enabled}})
+
     def check(self):
         try:
             raw=self._read()
@@ -87,7 +102,7 @@ class Config:
         return {'ok':True,'config':updated}
 
     def watch(self,stop,callback):
-        while not stop.wait(self.snapshot()['config_check_seconds']):
+        while not stop.wait(self.setting('config_check_seconds')):
             event=self.check()
             if event: callback(event)
 
@@ -95,5 +110,6 @@ class Config:
 def printable(text, settings):
     text=''.join(c for c in str(text) if c in '\n\t' or ord(c)>=32 and not 127<=ord(c)<=159)
     if not settings['symbols']['unicode']:
-        text=unicodedata.normalize('NFKD',text).encode('ascii',errors='replace').decode()
+        normalized=unicodedata.normalize('NFKD',text)
+        text=''.join(c for c in normalized if not unicodedata.combining(c)).encode('ascii',errors='replace').decode()
     return text

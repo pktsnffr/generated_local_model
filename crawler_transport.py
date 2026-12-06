@@ -11,16 +11,7 @@ import time
 import uuid
 
 from satellite import PROTOCOL, SERVICE, require_zmq, MAX_MESSAGE
-
-
-def private_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_suffix('.tmp')
-    with temporary.open('w') as out:
-        os.chmod(temporary, 0o600)
-        json.dump(value, out, indent=2)
-    os.replace(temporary, path)
+from server_config import write_json as private_json
 
 
 # This fixed program runs through the existing trusted SSH connection. Source code
@@ -75,6 +66,10 @@ with (root/'deploy.lock').open('a') as lock:
 '''
 
 
+class CrawlerCommunicationError(ValueError):
+    """Transport/protocol failure, distinct from an ordinary crawl-result error."""
+
+
 class CrawlerClient:
     def __init__(self, endpoint, credentials):
         self.endpoint, self.credentials = endpoint, credentials
@@ -99,16 +94,17 @@ class CrawlerClient:
                         response = json.loads(sock.recv())
                         break
                 else:
-                    raise ValueError('Satellite crawler timed out')
+                    raise CrawlerCommunicationError('Satellite crawler timed out')
             except (zmq.ZMQError, UnicodeError, json.JSONDecodeError) as exc:
-                raise ValueError('Satellite crawler communication failed') from exc
+                raise CrawlerCommunicationError('Satellite crawler communication failed') from exc
         if (not isinstance(response,dict) or response.get('version') != PROTOCOL
                 or response.get('request_id') != request_id or type(response.get('ok')) is not bool):
-            raise ValueError('Invalid or mismatched crawler response')
+            raise CrawlerCommunicationError('Invalid or mismatched crawler response')
         if not response['ok']:
-            raise ValueError('Crawler error: '+str(response.get('error',{}).get('message','unknown error')))
+            error = response.get('error', {})
+            raise ValueError('Crawler error: '+str(error.get('message','unknown error') if isinstance(error, dict) else error))
         if not isinstance(response.get('data'),dict):
-            raise ValueError('Crawler returned invalid data')
+            raise CrawlerCommunicationError('Crawler returned invalid data')
         return response['data']
 
 
@@ -193,4 +189,10 @@ class SatelliteManager:
                 if self.stop.wait(.1):
                     raise ValueError('Server stopping')
         client = self.client if self.state == 'ready' else self.ensure()
-        return client.request('crawl',params,self.settings['timeout_seconds'],self.stop)
+        try:
+            return client.request('crawl',params,self.settings['timeout_seconds'],self.stop)
+        except CrawlerCommunicationError as exc:
+            # Do not silently repeat a failed crawl. A later model request performs
+            # normal health/deployment recovery instead of trusting a stale client.
+            self.state, self.error = 'unavailable', str(exc)
+            raise

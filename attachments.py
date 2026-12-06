@@ -3,6 +3,7 @@ import argparse
 import base64
 import csv
 import hashlib
+import heapq
 import io
 import json
 import os
@@ -17,30 +18,27 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import unquote, urlsplit
 
-from crawler_transport import private_json
+from server_config import section, write_json as private_json
 
 IMAGES={'.png','.jpg','.jpeg','.webp','.tif','.tiff','.bmp'}
 DOCUMENTS={'.pdf','.docx','.pptx','.xlsx'}
-TEXT={'.txt','.md','.csv','.tsv','.json'}
+SOURCE={'.py','.pyi','.ipynb','.js','.jsx','.mjs','.cjs','.ts','.tsx','.c','.cc','.cpp','.cxx',
+        '.h','.hh','.hpp','.rs','.go','.java','.cs','.sh','.bash','.zsh','.ps1','.sql','.html',
+        '.htm','.css','.scss','.xml','.yaml','.yml','.toml','.ini','.cfg','.conf','.r','.rb',
+        '.php','.swift','.kt','.kts','.scala','.lua','.pl','.bat','.cmd','.dockerfile'}
+TEXT={'.txt','.md','.csv','.tsv','.json'}|SOURCE
 SUPPORTED=IMAGES|DOCUMENTS|TEXT
+PUBLIC_FIELDS='id,session,name,state,error,metadata,active'
+SOURCE_NAMES={'dockerfile','makefile','justfile','gemfile','rakefile','procfile'}
+
+
+def upload_suffix(name):
+    basename=Path(str(name).replace('\\','/')).name
+    return '.txt' if basename.lower() in SOURCE_NAMES else Path(basename).suffix.lower()
 
 
 def settings(state_dir):
-    template=json.loads(Path(__file__).with_name('upload_settings.json').read_text())
-    path=Path(state_dir)/'upload_settings.json'
-    if not path.exists(): private_json(path,template)
-    value=json.loads(path.read_text())
-    if not isinstance(value,dict) or set(value)!=set(template): raise ValueError('Invalid upload settings')
-    bounds={'max_file_bytes':(1024,64*1024**2),'max_batch_files':(1,100),'max_batch_bytes':(1024,256*1024**2),
-            'max_text_chars':(1000,1000000),'context_chars':(500,16000),'max_image_side':(256,4096),
-            'max_image_pixels':(1000000,50000000),'conversion_timeout_seconds':(1,600)}
-    for key,(low,high) in bounds.items():
-        if type(value[key]) is not int or not low<=value[key]<=high: raise ValueError('Invalid upload setting: '+key)
-    for key in ('docling_ocr','allow_model_downloads'):
-        if type(value[key]) is not bool: raise ValueError('Invalid upload setting: '+key)
-    if value['docling_artifacts_path'] is not None and not isinstance(value['docling_artifacts_path'],str):
-        raise ValueError('Invalid Docling artifacts path')
-    return value
+    return section(state_dir,'uploads')
 
 
 def path_arguments(text):
@@ -67,7 +65,7 @@ def collect_paths(paths,limits):
         if scanned>4096: raise ValueError('Directory is too large; select a smaller directory')
         if path.is_symlink():
             skipped.append(label+' (symlink)');return
-        if not path.is_file() or path.suffix.lower() not in SUPPORTED:
+        if not path.is_file() or upload_suffix(path.name) not in SUPPORTED:
             skipped.append(label+' (unsupported)');return
         resolved=path.resolve()
         if resolved in seen: return
@@ -129,12 +127,15 @@ def workbook_text(path,limit):
     except ImportError as exc: raise ValueError('Install openpyxl or requirements-documents.txt for spreadsheets') from exc
     values=load_workbook(path,read_only=True,data_only=True,keep_links=False)
     formulas=load_workbook(path,read_only=True,data_only=False,keep_links=False)
-    parts=[];count=0
+    parts=[];count=0;truncated=False
     try:
         for sheet in values:
             parts.append('# Sheet: '+sheet.title)
-            for row,raw in zip(sheet.iter_rows(max_row=1000,max_col=100,values_only=True),
-                               formulas[sheet.title].iter_rows(max_row=1000,max_col=100,values_only=True)):
+            rows=min(sheet.max_row or 1000,1000);columns=min(sheet.max_column or 100,100)
+            truncated=truncated or (sheet.max_row or 0)>1000 or (sheet.max_column or 0)>100
+            for row,raw in zip(sheet.iter_rows(max_row=rows,max_col=columns,values_only=True),
+                               formulas[sheet.title].iter_rows(max_row=rows,max_col=columns,values_only=True)):
+                if not any(value is not None for value in raw): continue
                 cells=[]
                 for value,formula in zip(row,raw):
                     text='' if value is None else str(value)
@@ -143,7 +144,7 @@ def workbook_text(path,limit):
                     cells.append(text.replace('\n',' '))
                 line=' | '.join(cells);parts.append(line);count+=len(line)
                 if count>=limit: return '\n'.join(parts),{'truncated':True,'formula_evaluation':False}
-        return '\n'.join(parts),{'formula_evaluation':False}
+        return '\n'.join(parts),{'formula_evaluation':False,'truncated':truncated}
     finally: values.close();formulas.close()
 
 
@@ -174,13 +175,21 @@ def preprocess(path,options):
             count=0
             for i,row in enumerate(reader):
                 if i>=1000: result['metadata']['truncated']=True;break
+                if len(row)>100: result['metadata']['truncated']=True
                 line=' | '.join(str(v).replace('\n',' ') for v in row[:100]);rows.append(line);count+=len(line)
                 if count>=limit: result['metadata']['truncated']=True;break
         result['text']='\n'.join(rows);result['parser']='csv'
-    elif suffix in {'.txt','.md','.json'}:
+    elif suffix in TEXT:
+        # Source/configuration uploads are evidence only: never import, execute,
+        # evaluate templates, or run notebook cells on the model host.
         text=path.read_text(encoding='utf-8-sig')
         result['text']=json.dumps(json.loads(text),indent=2,ensure_ascii=False) if suffix=='.json' else text
         result['parser']='text'
+    elif suffix=='.xlsx' and options.get('spreadsheet_parser','openpyxl')=='openpyxl':
+        # Workbooks already contain structured cells; avoid starting OCR/layout
+        # models for ordinary tabular questions and preserve cached/formula text.
+        result['text'],result['metadata']=workbook_text(path,limit)
+        result['parser']='openpyxl'
     elif suffix in DOCUMENTS:
         try:
             result['text'],structure=docling_convert(path,options)
@@ -190,7 +199,7 @@ def preprocess(path,options):
             result['text'],result['metadata']=workbook_text(path,limit)
             result['parser']='openpyxl';result['warnings'].append('Docling unavailable; used spreadsheet reader: '+str(exc)[:300])
     else: raise ValueError('Unsupported attachment type')
-    result['truncated']=len(result['text'])>limit
+    result['truncated']=bool(result['metadata'].get('truncated')) or len(result['text'])>limit
     result['text']=result['text'][:limit]
     return result
 
@@ -202,12 +211,14 @@ class AttachmentStore:
         self.stop=threading.Event()
         self.db.execute('''CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY,session TEXT,name TEXT,state TEXT,
             error TEXT DEFAULT '',text TEXT DEFAULT '',metadata TEXT DEFAULT '{}',image TEXT,path TEXT,active INTEGER DEFAULT 1)''')
+        self.db.execute('CREATE INDEX IF NOT EXISTS attachments_session_active ON attachments(session,active)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS attachments_path ON attachments(path)')
         self.db.execute("UPDATE attachments SET state='failed',error='Preprocessing interrupted by server restart; re-upload to retry' WHERE state IN ('queued','processing')")
 
     def receive(self,session,name,data):
         if not self.db.rows('SELECT id FROM sessions WHERE id=?',(session,)): raise ValueError('Unknown session')
         if not isinstance(name,str) or not 1<=len(name)<=500 or any(ord(c)<32 for c in name): raise ValueError('Invalid attachment name')
-        suffix=Path(name.replace('\\','/')).suffix.lower()
+        suffix=upload_suffix(name)
         if suffix not in SUPPORTED: raise ValueError('Unsupported file type: '+suffix)
         if not isinstance(data,str) or len(data)>self.options['max_file_bytes']*4//3+4: raise ValueError('File exceeds upload limit')
         try: raw=base64.b64decode(data,validate=True)
@@ -256,39 +267,58 @@ class AttachmentStore:
             self.db.execute("UPDATE attachments SET state='failed',error=? WHERE path=?",(str(exc)[:1000],str(source)))
 
     def get(self,identifier,session):
-        values=self.db.rows('SELECT * FROM attachments WHERE id=? AND session=?',(identifier,session))
-        if not values: raise ValueError('Unknown attachment')
-        return self.public(values[0])
+        return self.get_many([identifier],session)[0]
+
+    def get_many(self,identifiers,session):
+        """Fetch metadata without copying full extracted documents into each poll."""
+        if not identifiers: return []
+        marks=','.join('?' for _ in identifiers)
+        rows=self.db.rows(f'SELECT {PUBLIC_FIELDS} FROM attachments WHERE session=? AND id IN ({marks})',
+                          (session,*identifiers))
+        found={row['id']:self.public(row) for row in rows}
+        if any(identifier not in found for identifier in identifiers): raise ValueError('Unknown attachment')
+        return [found[identifier] for identifier in identifiers]
 
     @staticmethod
     def public(row):
         return {k:json.loads(v) if k=='metadata' else v for k,v in row.items() if k not in ('path','image','text')}
 
     def list(self,session):
-        return [self.public(row) for row in self.db.rows('SELECT * FROM attachments WHERE session=? ORDER BY rowid',(session,))]
+        return [self.public(row) for row in self.db.rows(f'SELECT {PUBLIC_FIELDS} FROM attachments WHERE session=? ORDER BY rowid',(session,))]
 
     def snapshot(self,session,include_pending=False):
-        rows=self.db.rows('SELECT * FROM attachments WHERE session=? AND active=1 ORDER BY rowid',(session,))
+        rows=self.db.rows('SELECT id,state FROM attachments WHERE session=? AND active=1 ORDER BY rowid',(session,))
         if not include_pending and any(r['state'] in ('queued','processing') for r in rows): raise ValueError('Attachments are still preprocessing; wait for /files to show ready')
         return [r['id'] for r in rows if r['state']=='ready' or include_pending]
 
     def evidence(self,identifiers,prompt,budget,vision=False):
+        if not identifiers: return {'text':'','images':[]}
         words=set(re.findall(r'\w{3,}',prompt.lower()))
-        candidates=[];images=[];notes=[]
-        for identifier in identifiers:
-            rows=self.db.rows("SELECT * FROM attachments WHERE id=? AND state='ready'",(identifier,))
-            if not rows: continue
-            row=rows[0]
+        marks=','.join('?' for _ in identifiers)
+        found={row['id']:row for row in self.db.rows(
+            f"SELECT id,name,text,image FROM attachments WHERE state='ready' AND id IN ({marks})",tuple(identifiers))}
+        rows=[found[identifier] for identifier in identifiers if identifier in found]
+        images=[];notes=[]
+        for row in rows:
             if row['image']:
                 if vision and len(images)<4: images.append(base64.b64encode(Path(row['image']).read_bytes()).decode())
                 elif not vision: notes.append(row['name']+': using extracted text only; this model cannot see the image.')
                 else: notes.append(row['name']+': image omitted from the four-image vision limit.')
-            chunks=[row['text'][i:i+1400] for i in range(0,len(row['text']),1400)]
-            for i,chunk in enumerate(chunks):
-                score=sum(chunk.lower().count(word) for word in words)+sum(10 for word in words if word in row['name'].lower())
-                candidates.append((score,-i,row['name'],identifier,chunk))
+        def candidates():
+            for row in rows:
+                name=row['name'].lower()
+                name_score=sum(10 for word in words if word in name)
+                for start in range(0,len(row['text']),1400):
+                    chunk=row['text'][start:start+1400];lower=chunk.lower()
+                    score=name_score+sum(lower.count(word) for word in words)
+                    yield (score,-start//1400,row['name'],row['id'],chunk)
+        # At most one short tail per file can be selected; every other complete
+        # chunk consumes 1,400 characters. Keep only enough ranked chunks to fill
+        # the context rather than sorting/copying all text from a large directory.
+        count=len(rows)+max(1,(budget+1399)//1400)
+        ranked=heapq.nlargest(count,candidates(),key=lambda item:(item[0],item[1]))
         selected=[];used=0
-        for _,_,name,identifier,chunk in sorted(candidates,key=lambda x:(x[0],x[1]),reverse=True):
+        for _,_,name,identifier,chunk in ranked:
             heading=f'\n[File {identifier}: {name}]\n'
             if used+len(heading)>=budget: break
             text=(heading+chunk[:budget-used-len(heading)])
@@ -297,7 +327,14 @@ class AttachmentStore:
         return {'text':('\n'.join(notes[:4])[:500]+''.join(selected))[:budget],'images':images}
 
     def has_images(self,identifiers):
-        return any(self.db.rows('SELECT id FROM attachments WHERE id=? AND image IS NOT NULL',(identifier,)) for identifier in identifiers)
+        return bool(self.image_ids(identifiers))
+
+    def image_ids(self,identifiers):
+        if not identifiers: return []
+        marks=','.join('?' for _ in identifiers)
+        found={row['id'] for row in self.db.rows(
+            f"SELECT id FROM attachments WHERE state='ready' AND image IS NOT NULL AND id IN ({marks})",tuple(identifiers))}
+        return [identifier for identifier in identifiers if identifier in found]
 
     def clone(self,identifiers,session):
         # Rows refer to immutable stored snapshots, so task branches need no byte copies.
