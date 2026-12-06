@@ -80,7 +80,8 @@ through that job's upload request. Background tasks inherit the same snapshot ru
 ## Use vision before reasoning
 
 Documents use Docling preprocessing/OCR as configured; spreadsheets and text also
-have local readers. For image attachments on a text-only selected model, the
+have local readers. Extracted PDF pictures and embedded Word/PowerPoint raster
+figures enter the same vision workflow as uploaded images. For images on a text-only selected model, the
 harness asks a running vision worker for prompt-specific observations, visible
 text and uncertainties. It supplies those observations to the selected chat model
 for calculation, reasoning and the final answer. The helper receives image data
@@ -89,8 +90,11 @@ and a focused question, without web/delegation tools. The session model stays se
 If the selected model already supports vision, it can read the normalized images
 directly. With no available vision worker, only OCR/text is used and the limitation
 is identified. Inspection errors return to the chat model as errors. Each vision
-call handles at most four images and labels which files were inspected; the model
-can request another subset with `inspect_images`.
+call handles at most four images and labels which files/figures were inspected.
+`read_attachments` exposes figure refs and page/slide labels; the model can request
+another subset with `inspect_images(image_refs=[...])`. Ask, for example,
+“Explain the diagram on slide 6 and compare it to the summary.” Native Office
+charts/SmartArt and unsupported vectors need a rendered PDF/PNG.
 
 The model can use `read_attachments` with a focused query or file IDs to retrieve
 different excerpts as its task changes. File IDs are restricted to the current
@@ -106,7 +110,11 @@ text-to-image; attaching an image does not enable pixel-preserving image editing
 For code, document and spreadsheet output, the model can use `create_artifact` to
 save a downloadable file from structured content. Input data, reasoning and file
 creation stay within the same job. See [artifact formats](attachments-and-images.md#generate-downloadable-files).
-There is no source-code execution or spreadsheet calculation service.
+For CSV/TSV/XLSX arithmetic, the model can call `analyze_table` to describe columns,
+filter records, compute grouped decimal totals and export the computed result.
+This reads the complete stored source within configured limits, rather than adding
+numbers from a truncated excerpt. There is no arbitrary code execution or formula
+recalculation. See [tables and document diagrams](tables-and-diagrams.md).
 
 `harness.max_parallel_jobs_per_model` permits up to four overlapping jobs by
 default, so one conversation awaiting an upload/permission need not block another.

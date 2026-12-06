@@ -33,6 +33,10 @@ on both programs or set `HAL_STATE_DIR` to change it.
   are saved, downloaded, and restored with conversation history.
 - “Review this source directory and save recommendations as review.md.” Source files
   are read as data; generated code is saved without execution.
+- “Explain the architecture diagram on slide 6.” Embedded document figures can
+  use a running vision model, then return observations to the selected chat model.
+- “Group sales.csv by region, total revenue, and save totals.xlsx.” Table tools
+  calculate from the stored source and produce a downloadable result.
 
 In the native window, compose a prompt before selecting/dropping files to send
 both together. Enter sends; Shift+Enter adds a line; Ctrl+Enter also sends.
@@ -54,8 +58,8 @@ The CLI supports `/upload "path or directory" -- prompt`.
 | Use case | Processing |
 | --- | --- |
 | Code/config/text | Source-aware directory uploads; bounded excerpts; downloadable source/Markdown/JSON |
-| Spreadsheets | Fast openpyxl XLSX reader; CSV/TSV; literal-value XLSX/CSV output |
-| Documents | Optional Docling for PDF/DOCX/PPTX and OCR; DOCX output with headings, paragraphs and tables |
+| Spreadsheets | CSV/TSV/XLSX filtering, exact totals and grouped summaries; downloadable computed results |
+| Documents | Optional Docling PDF/OCR; Word/PowerPoint text and embedded raster figures; styled DOCX output |
 | Images | Normalized uploads; vision observations returned to the selected chat model |
 | Image generation | Optional local Diffusers worker; affected chat models reload after completion/failure |
 
@@ -91,6 +95,7 @@ python3 teletype.py --check-config
 Use `--config-file PATH` with server check/format commands to select an exact file.
 See [workflow and optimization review](docs/optimization-review.md),
 [uploads/artifacts](docs/attachments-and-images.md), [crawler/harness](docs/crawler-harness.md),
+[tables and document diagrams](docs/tables-and-diagrams.md),
 [model setup](docs/model-management.md), and [prompt workflows](docs/context-workflows.md).
 
 ## Checks and examples
@@ -100,7 +105,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/benchmark_runtime.py --baseline-ref main
 ```
 
-[Current test output](docs/test-evidence/optimization-unittest.txt) and
+[Current test output](docs/test-evidence/tables-diagrams-unittest.txt) and
 [before/after overhead measurements](docs/test-evidence/optimization-benchmarks.json)
 use local services and model fixtures. Real models/GPUs, native desktop dialogs and
 public search egress need target-machine validation.

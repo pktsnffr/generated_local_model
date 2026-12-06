@@ -93,16 +93,26 @@ def validate_uploads(value):
     value = copy.deepcopy(value)
     if isinstance(value, dict):
         value.setdefault('spreadsheet_parser', 'openpyxl')
+        for key, default in {'table_max_rows':100000,'table_max_groups':1000,'analysis_timeout_seconds':30,
+                'document_images':True,'document_max_images':12,'document_image_budget_bytes':16777216,
+                'document_image_scale':1.0}.items():
+            value.setdefault(key,default)
     label = 'server.json.uploads'
     bounds = {'max_file_bytes': (1024, 64 * 1024**2), 'max_batch_files': (1, 100),
               'max_batch_bytes': (1024, 256 * 1024**2), 'max_text_chars': (1000, 1000000),
               'context_chars': (500, 16000), 'max_image_side': (256, 4096),
-              'max_image_pixels': (1000000, 50000000), 'conversion_timeout_seconds': (1, 600)}
-    _shape(value, {*bounds, 'spreadsheet_parser', 'docling_ocr', 'allow_model_downloads', 'docling_artifacts_path'}, label)
+              'max_image_pixels': (1000000, 50000000), 'conversion_timeout_seconds': (1, 600),
+              'table_max_rows':(1,1000000),'table_max_groups':(1,10000),'analysis_timeout_seconds':(1,300),
+              'document_max_images':(1,32),'document_image_budget_bytes':(1048576,67108864)}
+    _shape(value, {*bounds, 'spreadsheet_parser', 'docling_ocr', 'allow_model_downloads', 'docling_artifacts_path',
+                   'document_images','document_image_scale'}, label)
     for key, (low, high) in bounds.items():
         _integer(value[key], low, high, label + '.' + key)
-    for key in ('docling_ocr', 'allow_model_downloads'):
+    for key in ('docling_ocr', 'allow_model_downloads','document_images'):
         _boolean(value[key], label + '.' + key)
+    scale=value['document_image_scale']
+    if type(scale) not in (int,float) or not math.isfinite(scale) or not .5<=scale<=2:
+        raise ValueError(label+'.document_image_scale must be a finite number from 0.5 to 2')
     if value['spreadsheet_parser'] not in ('openpyxl', 'docling'):
         raise ValueError(label + '.spreadsheet_parser must be openpyxl or docling')
     if value['docling_artifacts_path'] is not None:

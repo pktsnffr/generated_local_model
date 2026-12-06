@@ -39,7 +39,8 @@ available, and interrupted files can be uploaded again.
 
 | Input | Processing |
 | --- | --- |
-| PDF, DOCX, PPTX | Docling Markdown plus structured document export |
+| PDF | Docling Markdown, structured export and recognized figure images |
+| DOCX, PPTX | Docling text when available; local text fallback and embedded raster images |
 | XLSX | openpyxl by default; sheet names, formula text and cached values; optional Docling |
 | Source/build files, CSV, TSV, JSON, TXT, Markdown | Bounded data-only text/tabular normalization |
 | PNG, JPEG, WebP, TIFF, BMP | EXIF orientation normalization, size-limited PNG for vision, optional Docling OCR |
@@ -57,6 +58,11 @@ conversation, 64 MiB/client batch, 200,000 extracted characters/file, and 120 se
 per conversion. XLSX/CSV fallback readers inspect at most 1,000 rows and 100 columns.
 Images are limited to 25 million pixels and normalized to a 1,536-pixel long edge.
 The current model receives at most four normalized images per prompt.
+Document figure extraction defaults to 12 pictures and 16 MiB of normalized images
+per file. The model can select later figures with `inspect_images` and the refs from
+`read_attachments`. Linked images are not fetched. Native Office charts, SmartArt
+and unsupported vector formats require a rendered PDF/PNG. See
+[tables and diagrams](tables-and-diagrams.md) for extraction limits and settings.
 `uploads.spreadsheet_parser` selects `openpyxl` (default) or `docling`. The default
 avoids loading document models for already structured spreadsheets. Empty padding
 is omitted; row/column/text truncation remains visible in conversion metadata.
@@ -82,6 +88,12 @@ records which excerpts and image references were used. Attachment content is
 labeled untrusted data in the model context.
 The harness caches unchanged excerpts within a turn and successful observations
 for the same immutable images/question. Both caches are bounded and reset on restart.
+
+For calculations, the model can use `analyze_table` on the original CSV/TSV/XLSX
+snapshot instead of the bounded text preview. It supports filters, exact decimal
+totals, grouped summaries and exports. Formula caches are read without evaluating
+formulas; missing caches and excluded values are reported. See the
+[analysis workflow](tables-and-diagrams.md#compute-from-uploaded-tables).
 
 ## Generate downloadable files
 
@@ -184,3 +196,6 @@ The existing ZeroMQ/local HTTP integration tests remain part of the suite.
 The [current integrated run](test-evidence/optimization-unittest.txt) covers
 ordinary-prompt research, upload requests, snapshot/retrieval behavior, artifact
 downloads/reconnect, real DOCX parsing and XLSX round trips.
+The [tables and diagrams run](test-evidence/tables-diagrams-unittest.txt) adds full
+source analysis, exact arithmetic, actual Word/PowerPoint image packages, figure
+selection and persistence. PDF/Docling adapters and vision inference use fixtures.
