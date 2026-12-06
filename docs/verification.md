@@ -1,5 +1,9 @@
 # Execution report — December 5, 2026 (America/Los_Angeles)
 
+This report records the initial chat/backend refactor. See the
+[crawler/harness report](crawler-harness.md#verification) for the subsequent ZeroMQ,
+web-context, startup provisioning and appearance configuration checks.
+
 The refactor was checked against upstream commit
 `e7e3dd6380b1c7dc0549df61e834a96829a61f29` of
 [pktsnffr/generated_local_model](https://github.com/pktsnffr/generated_local_model).

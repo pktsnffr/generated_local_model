@@ -12,6 +12,7 @@ import threading
 import time
 from urllib import error, parse, request
 import uuid
+from teletype_config import Config, DEFAULT_PATH, printable
 
 DEFAULT_STATE = Path(os.environ.get("HAL_STATE_DIR", "~/.local/state/halServer")).expanduser()
 HELP = """/help                    Commands
@@ -25,7 +26,9 @@ HELP = """/help                    Commands
 /jobs                    List task IDs, states and results
 /watch ID                Replay/stream a job; Ctrl+C detaches from it
 /approve ID | /deny ID    Answer one model's web-search permission request
-/search QUERY            Request an approved satellite search via the model
+/search QUERY            Crawl web results and answer with their evidence
+/browse URL              Read a page and incorporate it into the answer
+/config                  Show appearance configuration path and validation status
 /catalog                 List manifest entries (setup filters by hardware)
 /update                  Poll the current model catalog in the background
 /quit                    Close Teletype; halServer and tasks keep running
@@ -65,15 +68,23 @@ class Client:
 
 
 class Terminal:
-    def __init__(self, client, session=None):
+    def __init__(self, client, session=None, config=None):
         self.client, self.session = client, session
+        self.config = config or Config()
         self.closed = threading.Event()
         self.output_lock = threading.Lock()
         self.notified, self.finished = set(), set()
 
     def say(self, text="", end="\n"):
         with self.output_lock:
-            print(display_text(text), end=end, flush=True)
+            print(printable(text,self.config.snapshot()), end=end, flush=True)
+
+    def read_line(self):
+        return input("\n"+self.config.snapshot()["prompt"])
+
+    def config_event(self,event):
+        self.say("Appearance configuration reloaded." if event['ok'] else
+                 "Configuration rejected; keeping last valid settings: "+event['error'])
 
     def permissions(self, status):
         for item in status["approvals"]:
@@ -83,12 +94,12 @@ class Terminal:
                          f"  /approve {item['id']}  or  /deny {item['id']}")
 
     def monitor(self):
-        while not self.closed.wait(1):
+        while not self.closed.wait(self.config.snapshot()["monitor_seconds"]):
             try:
                 status = self.client.call("/status")
                 self.permissions(status)
                 for item in status["jobs"]:
-                    if item["state"] not in ("queued", "running", "waiting_approval") and item["id"] not in self.finished:
+                    if self.config.snapshot()["show_task_notifications"] and item["state"] not in ("queued", "running", "waiting_approval") and item["id"] not in self.finished:
                         self.finished.add(item["id"])
                         self.say(f"\nTASK {item['id']} {item['state']} | /watch {item['id']}")
             except ValueError:
@@ -97,9 +108,9 @@ class Terminal:
     def history(self, recent=False):
         params = {"session": self.session}
         if recent:
-            params["limit"] = 30
+            params["limit"] = self.config.snapshot()["history_messages"]
         for msg in self.client.call("/history?" + parse.urlencode(params)):
-            if msg.get("content"):
+            if msg["role"] in ("user","assistant") and msg.get("content"):
                 self.say(f"{msg['role'].upper()}> {msg['content']}")
 
     def status(self):
@@ -112,6 +123,10 @@ class Terminal:
         for job in state["jobs"]:
             if job["state"] in ("queued", "running", "waiting_approval"):
                 self.say(f"  Active task {job['id']} | {job['node']} | {job['state']} | /watch {job['id']}")
+        if state.get('harness'):
+            remote=state['harness']['satellite']
+            self.say(f"  Crawler: {remote['state']} | {remote['endpoint']}")
+            if remote['error']: self.say("  "+remote['error'])
         self.permissions(state)
         return state
 
@@ -127,6 +142,11 @@ class Terminal:
                     data = json.loads(event["payload"])
                     if event["kind"] == "token":
                         self.say(data, end="")
+                    elif event["kind"] == "web_status":
+                        messages={"crawling":"Reading web sources…", "received":"Sources received; preparing an answer…",
+                                  "failed":"Web lookup unavailable; continuing with that limitation."}
+                        if data.get("state") in messages:
+                            self.say("\n"+messages[data["state"]])
                     elif event["kind"] == "delegated":
                         self.say(f"\n[Delegated to {data['node']}; task {data['job']}]")
                     elif event["kind"] == "failed":
@@ -201,10 +221,13 @@ class Terminal:
             result = self.client.call("/jobs", {"session": self.session, "prompt": arg, "node": node,
                                               "background": True, "request_id": uuid.uuid4().hex})
             self.say(f"Background task {result['id']} on {result['node']}; safe to close this terminal.")
-        elif command == "/search":
+        elif command in ("/search","/browse"):
             if not arg:
-                raise ValueError("Usage: /search query")
-            self.chat("Use web_search for this query, then summarize the sources: " + arg)
+                raise ValueError("Usage: "+command+" query-or-URL")
+            params={"query":arg} if command=="/search" else {"urls":[arg]}
+            self.chat("Use web evidence to answer this request: "+arg,params)
+        elif command == "/config":
+            self.say(f"Appearance: {self.config.path} | "+(self.config.error or "valid"))
         elif command == "/catalog":
             manifest = self.client.call("/manifest")
             self.say(f"Manifest checked {manifest.get('checked_at')} | {manifest['scope']}")
@@ -218,14 +241,25 @@ class Terminal:
             self.say("Unknown command. /help lists commands.")
         return True
 
-    def chat(self, text):
-        result = self.client.call("/jobs", {"session": self.session, "prompt": text, "request_id": uuid.uuid4().hex})
+    def chat(self, text, web_request=None):
+        payload = {"session": self.session, "prompt": text, "request_id": uuid.uuid4().hex}
+        if web_request is not None: payload["web_request"] = web_request
+        result = self.client.call("/jobs", payload)
         self.watch(result["id"])
 
     def run(self):
-        self.say("╔══════════════════════════════════════════════════════════╗\n"
-                 "║  T E L E T Y P E   /   H A L   M A I N F R A M E          ║\n"
-                 "╚══════════════════════════════════════════════════════════╝")
+        settings=self.config.snapshot()
+        if settings['show_banner']:
+            title=settings['banner']
+            if settings['symbols']['enabled']:
+                left,right,horizontal=('╔','╗','═') if settings['symbols']['unicode'] else ('+','+','-')
+                bottom_left,bottom_right=('╚','╝') if settings['symbols']['unicode'] else ('+','+')
+                self.say(left+horizontal*(len(title)+2)+right)
+                self.say(('║' if settings['symbols']['unicode'] else '|')+' '+title+' '+('║' if settings['symbols']['unicode'] else '|'))
+                self.say(bottom_left+horizontal*(len(title)+2)+bottom_right)
+            else:
+                self.say(title)
+        self.say("Appearance configuration: "+str(self.config.path))
         initial = self.status()
         self.finished.update(j["id"] for j in initial["jobs"] if j["state"] not in ("queued", "running", "waiting_approval"))
         sessions = self.client.call("/sessions")
@@ -241,10 +275,12 @@ class Terminal:
         self.say("Recent transcript restored. /history replays the full conversation.")
         monitor = threading.Thread(target=self.monitor, daemon=True)
         monitor.start()
+        watcher=threading.Thread(target=self.config.watch,args=(self.closed,self.config_event),daemon=True)
+        watcher.start()
         try:
             while True:
                 try:
-                    text = input("\nTTY> ").strip()
+                    text = self.read_line().strip()
                     if not text:
                         continue
                     if text.startswith("/"):
@@ -259,23 +295,15 @@ class Terminal:
         finally:
             self.closed.set()
             monitor.join(timeout=4)
+            watcher.join(timeout=1)
         self.say("DISCONNECTED | halServer retains all conversations and tasks.")
         return 0
 
 
 def spawn_terminal(arguments):
-    argv = [sys.executable, str(Path(__file__).resolve()), *arguments]
-    if os.name == "nt":
-        subprocess.Popen(argv, creationflags=subprocess.CREATE_NEW_CONSOLE)
-    elif sys.platform == "darwin":
-        command = shlex.join(argv)
-        subprocess.Popen(["osascript", "-e", "tell application \"Terminal\" to do script " + json.dumps(command)])
-    else:
-        for executable, flag in (("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("konsole", "-e"), ("xterm", "-e")):
-            if shutil.which(executable):
-                subprocess.Popen([executable, flag, *argv], start_new_session=True)
-                return
-        raise ValueError("No desktop terminal found; run python3 teletype.py in your terminal")
+    argv = [sys.executable, str(Path(__file__).resolve()), '--window', *arguments]
+    kwargs={'start_new_session':True} if os.name!='nt' else {'creationflags':subprocess.CREATE_NEW_PROCESS_GROUP}
+    subprocess.Popen(argv,stdin=subprocess.DEVNULL,**kwargs)
 
 
 def main(argv=None):
@@ -283,13 +311,27 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, default=DEFAULT_STATE)
     parser.add_argument("--session")
+    parser.add_argument("--config", type=Path, default=DEFAULT_PATH, help="Appearance JSON")
+    parser.add_argument("--check-config", action="store_true", help="Validate appearance JSON and exit")
+    parser.add_argument("--window", action="store_true", help="Use the font-configurable native terminal window")
     parser.add_argument("--new-window", action="store_true", help="Spawn a desktop terminal and reconnect")
     args = parser.parse_args(arguments)
     try:
+        config=Config(args.config)
+        if args.check_config:
+            print("Configuration valid: "+str(config.path))
+            return 0
         if args.new_window:
             spawn_terminal([x for x in arguments if x != "--new-window"])
             return 0
-        return Terminal(Client(args.state_dir.expanduser()), args.session).run()
+        client=Client(args.state_dir.expanduser())
+        if args.window:
+            from teletype_window import run_window
+            return run_window(client,args.session,config)
+        return Terminal(client, args.session, config).run()
+    except ImportError:
+        print("Error: The native window needs Python Tk support (python3-tk on Linux).", file=sys.stderr)
+        return 1
     except (ValueError, OSError) as exc:
         print("Error: " + display_text(exc), file=sys.stderr)
         return 1

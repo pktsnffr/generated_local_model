@@ -304,7 +304,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_web_search_waits_for_permission_then_only_uses_satellite(self):
         client_model = Scripted([call('web_search', query='new models'), answer('sources received')])
-        with patch.object(hal, 'satellite_search', return_value={'results':[{'title':'source'}]}) as proxy:
+        with patch('crawler_transport.SatelliteManager.crawl', return_value={'sources':[], 'errors':[]}) as proxy:
             with service(clients={'node-1':client_model}) as (_, client, _):
                 sid = client.call('/sessions', {})['id']
                 job = client.call('/jobs', {'session':sid,'prompt':'search'})
@@ -312,12 +312,12 @@ class ServiceTests(unittest.TestCase):
                 proxy.assert_not_called()
                 client.call('/approval', {'id':approval['id'],'decision':'approved'})
                 self.assertEqual(finished(client, job['id'])['result'], 'sources received')
-                proxy.assert_called_once_with('new models')
+                self.assertEqual(proxy.call_args.args[0]['query'],'new models')
                 self.assertEqual(client_model.calls[1][1][-1]['role'], 'tool')
 
     def test_denial_and_expiry_never_contact_satellite(self):
         for decision in ('denied', 'expired'):
-            with self.subTest(decision=decision), patch.object(hal, 'satellite_search') as proxy:
+            with self.subTest(decision=decision), patch('crawler_transport.SatelliteManager.crawl') as proxy:
                 model = Scripted([call('web_search', query='test'), answer('offline answer')])
                 with service(clients={'node-1':model}, approval_timeout=.15) as (_, client, _):
                     sid = client.call('/sessions', {})['id']
@@ -418,21 +418,11 @@ class SatelliteTests(unittest.TestCase):
         self.assertEqual(parse_host(sent.full_url), 'html.duckduckgo.com')
         self.assertNotIn('Forwarded', str(sent.header_items()))
 
-    def test_ssh_transport_is_batch_strict_and_on_demand(self):
-        result = Mock(stdout='{"results": []}')
-        with patch.object(hal.subprocess, 'run', return_value=result) as run:
-            self.assertEqual(hal.satellite_search('test')['results'], [])
-        argv = run.call_args.args[0]
-        self.assertIn('gnat@satellite', argv)
-        self.assertIn('BatchMode=yes', argv)
-        self.assertIn('StrictHostKeyChecking=yes', argv)
-        self.assertEqual(json.loads(run.call_args.kwargs['input'])['query'], 'test')
-
-    def test_satellite_rejects_arbitrary_fetch_operation(self):
-        proc = subprocess.run([sys.executable,str(ROOT/'satellite.py'),'--stdio'],
-                              input='{"operation":"fetch","query":"http://localhost"}',text=True,capture_output=True,timeout=3)
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn('Only', json.loads(proc.stdout)['error'])
+    def test_satellite_rejects_arbitrary_operation(self):
+        rpc=satellite.RPC({'token':'secret'})
+        value=rpc.handle({'version':1,'request_id':'request-123','token':'secret','operation':'shell','params':{}})
+        self.assertFalse(value['ok'])
+        self.assertIn('Unknown operation',value['error']['message'])
 
     def test_escape_sequences_removed_from_model_output(self):
         self.assertNotIn('\x1b', teletype.display_text('\x1b]52;clipboard\x07'))
