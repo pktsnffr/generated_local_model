@@ -491,22 +491,27 @@ class Harness:
     @staticmethod
     def compact(value,budget):
         shaped=copy.deepcopy(value)
-        if isinstance(shaped,dict) and shaped.get('untrusted_attachment_data'):
-            while len(json.dumps(shaped))>budget:
+        table=isinstance(shaped,dict) and shaped.get('untrusted_table_data')
+        if table:shaped.pop('header',None)
+        # Measure once per pass. Bulk reductions avoid repeatedly serializing a
+        # complete large result just to discard a few hundred more characters.
+        while (size:=len(json.dumps(shaped)))>budget:
+            if isinstance(shaped,dict) and shaped.get('untrusted_attachment_data'):
                 if len(shaped.get('text',''))>400:
-                    shaped['text']=shaped['text'][:-300];shaped['truncated']=True
+                    shaped['text']=shaped['text'][:max(100,len(shaped['text'])-max(300,size-budget))]
+                    shaped['truncated']=True
                 elif shaped.get('visual_inputs'):
                     shaped['visual_inputs'].pop();shaped['visual_inputs_omitted']=True
                 else:
                     return {'untrusted_attachment_data':True,'error':'Request fewer attachment IDs to fit the context budget.'}
-            return shaped
-        if isinstance(shaped,dict) and shaped.get('untrusted_table_data'):
-            shaped.pop('header',None)
-            while len(json.dumps(shaped))>budget:
+            elif table:
                 records=shaped.get('rows') or shaped.get('summary')
                 if records:
-                    records.pop();shaped['preview_truncated']=True
-                    if shaped.get('source_rows') and len(shaped['source_rows'])>len(shaped.get('rows',[])):shaped['source_rows'].pop()
+                    excess=size-budget
+                    while records and excess>0:
+                        excess-=len(json.dumps(records.pop()))+2
+                    shaped['preview_truncated']=True
+                    if 'source_rows' in shaped:shaped['source_rows']=shaped['source_rows'][:len(shaped.get('rows',[]))]
                     if shaped.get('operation')=='describe':
                         shaped['columns']=[item['column'] for item in records];shaped['columns_truncated']=True
                 else:
@@ -514,31 +519,23 @@ class Harness:
                     return {'untrusted_table_data':True,'error':'Result metadata exceeds context budget; request fewer columns/metrics.',
                         'attachment_id':shaped.get('attachment_id'),'counts':shaped.get('counts'),
                         **({'artifact':shaped['artifact']} if shaped.get('artifact') else {})}
-            return shaped
-        if not isinstance(shaped,dict) or not isinstance(shaped.get('sources'),list):
-            if len(json.dumps(shaped))>budget:
+            elif not isinstance(shaped,dict) or not isinstance(shaped.get('sources'),list):
                 return {'truncated':True,'result':str(shaped)[:max(0,budget//2)]}
-            return shaped
-        # Shrink body text first, then metadata/records, until JSON fits the budget.
-        while len(json.dumps(shaped))>budget:
-            longest=max(shaped['sources'],key=lambda x:len(x['text']),default=None)
-            navigation=max(shaped['sources'],key=lambda x:len(x.get('links',[])),default=None)
-            if longest and len(longest['text'])>400:
-                longest['text']=longest['text'][:max(400,len(longest['text'])-500)]
-                shaped['truncated']=True
-            elif navigation and len(navigation.get('links',[]))>2:
-                navigation['links'].pop()
-            elif shaped.get('search_results'):
-                shaped['search_results'].pop()
-            elif shaped.get('errors'):
-                shaped['errors'].pop()
-            elif longest and longest['text']:
-                longest['text']=''
-                shaped['truncated']=True
-            elif navigation and navigation.get('links'):
-                navigation['links'].pop()
-            elif shaped['sources']:
-                shaped['sources'].pop()
             else:
-                break
+                # Keep source labels/navigation while balancing body excerpts.
+                longest=max(shaped['sources'],key=lambda x:len(x['text']),default=None)
+                navigation=max(shaped['sources'],key=lambda x:len(x.get('links',[])),default=None)
+                if longest and len(longest['text'])>400:
+                    cap=max(400,min(len(longest['text'])-500,len(longest['text'])*budget//size))
+                    for source in shaped['sources']:source['text']=source['text'][:cap]
+                    shaped['truncated']=True
+                elif navigation and len(navigation.get('links',[]))>2:
+                    navigation['links'].pop()
+                elif shaped.get('search_results'):shaped['search_results'].pop()
+                elif shaped.get('errors'):shaped['errors'].pop()
+                elif longest and longest['text']:
+                    longest['text']='';shaped['truncated']=True
+                elif navigation and navigation.get('links'):navigation['links'].pop()
+                elif shaped['sources']:shaped['sources'].pop()
+                else:break
         return shaped

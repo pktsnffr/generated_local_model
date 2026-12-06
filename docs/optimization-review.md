@@ -1,7 +1,62 @@
 # Workflow and optimization review
 
-This pass starts from merged PR #6, commit
-`b98473fced134dad36c88a64df5ebe6792d84987`. The two approved larger changes are a
+## Code reduction and performance follow-up
+
+The latest pass starts from merged PR #8,
+`7152af07098c847b6d2d86e822e99b85ba64d090`. Runtime Python source drops from
+**5,522 to 5,472 lines**, with **46 fewer statements** and 2,431 fewer bytes across
+the same 12 modules. Tests and documentation are excluded from those counts.
+
+Repeated Ollama chat/download stream readers now share one parser. Teletype and
+server validation share their existing type/shape checks, while appearance still
+lives in its own JSON file and invalid edits retain the last valid settings.
+Image generation uses the common artifact registry directly, removing a duplicate
+metadata write and the separate image-path lookup logic. Unused helpers,
+instructions and imports were removed.
+
+Background-task history copies now use one write transaction. Attachment branches
+copy directly within SQLite in one transaction, without loading large document
+bodies into Python. New jobs record all initial options in one INSERT. Artifact
+HTTP responses stream 64 KiB chunks instead of allocating a complete file body.
+
+Spreadsheet metrics share one accumulator per column, including counts, so asking
+for sum/mean/min/max/count parses each numeric input once. Context shaping measures
+each pass once and removes excess text/rows in batches, retaining source labels,
+navigation and whole numeric values. Terminal control filtering uses a single
+regular-expression pass.
+
+The [recorded comparison](test-evidence/reduction-benchmarks.json) runs the pinned
+baseline and current code in separate Python processes, using local synthetic
+inputs. These are application-overhead measurements; no model inference, GPU,
+DNS or internet latency is measured. Timings vary by machine and run.
+
+| Probe | Before | After |
+| --- | ---: | ---: |
+| SQLite connections for a 200-message task snapshot, including verification | 211 | 12 |
+| Same task snapshot | 675.244 ms | 18.871 ms |
+| Five grouped metrics over 20,000 table rows | 260.840 ms | 132.250 ms |
+| Fit five web-source records into context | 8.881 ms | 0.244 ms |
+| Format 100,000 terminal chunks | 130.837 ms | 111.267 ms |
+
+Unchanged probes remain in the raw record: attachment context still uses five SQL
+reads and 6,272,000 text characters; crawler requests still use four HTTP fetches,
+one robots fetch and three DNS checks. No additional speedup is claimed for those
+paths. Existing worker isolation, model restoration and web permissions remain.
+
+```sh
+python3 tests/benchmark_runtime.py --baseline-ref 7152af07098c847b6d2d86e822e99b85ba64d090
+```
+
+[All 250 tests pass](test-evidence/reduction-unittest.txt), including snapshot
+ordering/scope, figure persistence, exact metrics and quality counts, source
+navigation, Unicode/control filtering, protocol failures and artifact replay.
+Server/client configuration and Python syntax checks also pass. No dependency or
+setting is added; existing files need no migration for this pass.
+
+## Earlier workflow consolidation
+
+The earlier pass below starts from merged PR #6, commit
+`b98473fced134dad36c88a64df5ebe6792d84987`. Its two approved larger changes were a
 unified file-artifact workflow and consolidated editable server settings.
 
 ## Data flow
@@ -27,7 +82,8 @@ other conversations proceed while a turn waits for a human or external task.
 
 ## Fewer runtime files
 
-Checked-in root Python/configuration files drop from **16 to 14**. Tests and review
+That consolidation reduced root Python/configuration files from **16 to 14**, before
+the table-analysis module was added. Tests and review
 evidence are additional development files and are not counted as runtime reduction.
 
 | Previous organization | Current organization |

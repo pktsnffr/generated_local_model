@@ -83,6 +83,17 @@ class AnalysisTests(unittest.TestCase):
         result=self.run_table('Value\nunknown\n','aggregate',metrics=[{'op':'sum','column':'Value'}],on_invalid='skip')
         self.assertEqual(result['rows'],[[None]])
 
+    def test_multiple_metrics_preserve_independent_counts_and_quality_per_column(self):
+        result=self.run_table('Group,Value,Other\nA,0.1,2\nA,0.2,4\nA,unknown,\nA,,6\n','aggregate',
+            group_by=['Group'],on_invalid='skip',metrics=[{'op':'count','as':'rows'},
+                {'op':'count','column':'Value','as':'present'},
+                *[{'op':op,'column':'Value'} for op in ('sum','mean','min','max')],
+                {'op':'sum','column':'Other','as':'other_sum'},{'op':'count','column':'Other','as':'other_present'}])
+        self.assertEqual(result['rows'],[['A',4,3,'0.3','0.15','0.1','0.2','12',3]])
+        for op in ('sum','mean','min','max'):
+            self.assertEqual(result['metric_quality'][op+'_Value'],{'missing':1,'excluded_nonnumeric':1,'uncached_formulas':0})
+        self.assertEqual(result['metric_quality']['other_sum'],{'missing':1,'excluded_nonnumeric':0,'uncached_formulas':0})
+
     def test_delimiter_header_and_empty_aggregate_are_explicit(self):
         result=self.run_table('Report\nRegion;Value\nWest;4\n','aggregate',header_row=2,delimiter=';',
             metrics=[{'op':'count'},{'op':'sum','column':'Value'}])

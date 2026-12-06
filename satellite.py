@@ -125,7 +125,6 @@ import re
 import secrets
 import signal
 import socket
-import ssl
 import threading
 import time
 from collections import OrderedDict

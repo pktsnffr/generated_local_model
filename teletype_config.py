@@ -7,6 +7,8 @@ import re
 import threading
 import unicodedata
 
+from server_config import _shape, _text, _integer, _boolean
+
 DEFAULT_PATH = Path(__file__).with_name('teletype.json')
 
 
@@ -16,41 +18,30 @@ def validate(value):
     if isinstance(value,dict):
         value=copy.deepcopy(value)
         value.setdefault('attachments',{'drag_and_drop':True,'preview_images':True,'download_dir':None})
-    if not isinstance(value,dict) or set(value)!=expected:
-        if not isinstance(value,dict): raise ValueError('Teletype configuration must be a JSON object')
-        missing=', '.join(sorted(expected-set(value)))
-        unknown=', '.join(sorted(set(value)-expected))
-        raise ValueError('Invalid Teletype options'+('; missing: '+missing if missing else '')+
-                         ('; unknown: '+unknown if unknown else ''))
+    _shape(value,expected,'Teletype configuration')
     for key,keys in [('font',{'family','size','weight'}),('colors',{'background','foreground','accent'}),
                      ('symbols',{'enabled','unicode'}),('window',{'title','width','height'})]:
-        if not isinstance(value[key],dict) or set(value[key])!=keys:
-            raise ValueError('Invalid '+key+' options')
-    def text(label, s, limit):
-        if not isinstance(s,str) or not 1<=len(s)<=limit or any(ord(c)<32 or 127<=ord(c)<=159 for c in s):
-            raise ValueError('Invalid text setting: '+label)
+        _shape(value[key],keys,key)
     for label,s,limit in [('font.family',value['font']['family'],100),('window.title',value['window']['title'],120),
                           ('prompt',value['prompt'],80),('banner',value['banner'],120)]:
-        text(label,s,limit)
-    for n,low,high in [(value['font']['size'],6,72),(value['window']['width'],320,3840),
-                      (value['window']['height'],240,2160),(value['history_messages'],1,1000)]:
-        if type(n) is not int or not low<=n<=high: raise ValueError('Invalid integer option')
+        _text(s,1,limit,label)
+    for label,n,low,high in [('font.size',value['font']['size'],6,72),('window.width',value['window']['width'],320,3840),
+                      ('window.height',value['window']['height'],240,2160),('history_messages',value['history_messages'],1,1000)]:
+        _integer(n,low,high,label)
     if value['font']['weight'] not in ('normal','bold'): raise ValueError('Invalid font weight')
     for color in value['colors'].values():
         if not isinstance(color,str) or not re.fullmatch('#[0-9a-fA-F]{6}',color): raise ValueError('Colors must be #RRGGBB')
     for flag in [value['show_banner'],value['show_task_notifications'],*value['symbols'].values()]:
-        if type(flag) is not bool: raise ValueError('Expected a JSON boolean')
+        _boolean(flag,'Teletype toggle')
     for key,low,high in [('monitor_seconds',.1,60),('config_check_seconds',.05,10)]:
         if type(value[key]) not in (int,float) or not low<=value[key]<=high:
             raise ValueError('Invalid polling interval: '+key)
     attachment=value['attachments']
-    if not isinstance(attachment,dict) or set(attachment)!={'drag_and_drop','preview_images','download_dir'}:
-        raise ValueError('Invalid attachment UI options')
-    if type(attachment['drag_and_drop']) is not bool or type(attachment['preview_images']) is not bool:
-        raise ValueError('Attachment UI toggles must be booleans')
+    _shape(attachment,{'drag_and_drop','preview_images','download_dir'},'attachments')
+    for key in ('drag_and_drop','preview_images'):_boolean(attachment[key],'attachments.'+key)
     if attachment['download_dir'] is not None:
-        text('attachments.download_dir',attachment['download_dir'],4096)
-    return copy.deepcopy(value)
+        _text(attachment['download_dir'],1,4096,'attachments.download_dir')
+    return value
 
 
 class Config:
@@ -108,7 +99,7 @@ class Config:
 
 
 def printable(text, settings):
-    text=''.join(c for c in str(text) if c in '\n\t' or ord(c)>=32 and not 127<=ord(c)<=159)
+    text=re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]','',str(text))
     if not settings['symbols']['unicode']:
         normalized=unicodedata.normalize('NFKD',text)
         text=''.join(c for c in normalized if not unicodedata.combining(c)).encode('ascii',errors='replace').decode()

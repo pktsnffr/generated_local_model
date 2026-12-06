@@ -52,15 +52,6 @@ CREATE_ARTIFACT_TOOL = {'type': 'function', 'function': {
     }, 'required': ['name'], 'additionalProperties': False},
 }}
 
-ARTIFACT_INSTRUCTIONS = '''Use create_artifact when the user requests a downloadable code, document,
-spreadsheet or data file. First inspect relevant uploads and web evidence, then
-write the requested file. Put actual file content in the tool arguments, without
-surrounding code fences. DOCX blocks support headings, paragraphs and tables;
-XLSX sheets contain literal values (formula-like strings are not evaluated).
-Report the returned artifact; never claim to have created a file without it.
-'''
-
-
 def _extension(name):
     return Path(name).suffix.lower() or ('.txt' if name in ('Dockerfile', 'Makefile') else '')
 

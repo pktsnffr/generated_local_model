@@ -5,6 +5,7 @@ Each version runs in a fresh Python process to avoid cross-version import caches
 Timings describe these synthetic probes, not model throughput or live web latency.
 """
 import argparse
+import ast
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -30,7 +31,12 @@ def probes(root):
     import halServer as hal
     import satellite
     import teletype_config
+    from Harness import Harness
     results={}
+    runtime=list(root.glob('*.py'))
+    results['runtime_source']={'files':len(runtime),'lines':sum(len(p.read_text().splitlines()) for p in runtime),
+        'statements':sum(sum(isinstance(n,ast.stmt) for n in ast.walk(ast.parse(p.read_text()))) for p in runtime),
+        'bytes':sum(p.stat().st_size for p in runtime)}
     with tempfile.TemporaryDirectory() as temp:
         database=hal.Store(Path(temp)/'benchmark.sqlite3')
         chunks=['token ']*1000
@@ -92,7 +98,48 @@ def probes(root):
                 return app.context(node,sid)
             _,milliseconds=elapsed(context)
             results['attachment_context']=dict(counts,files=32,ms=milliseconds)
+            # Leave inference queued so timing covers only branch construction.
+            # Count database connections, including reads and verification.
+            app.db.rows,app.db.connection=original_rows,original_connection
+            transcript=[{'role':role,'content':f'{i}: '+role+' notes '*50}
+                        for i in range(100) for role in ('user','assistant')]
+            with app.db.connection() as connection:
+                connection.executemany('INSERT INTO messages(session,role,payload) VALUES(?,?,?)',
+                    [('branch-source',m['role'],json.dumps(m)) for m in transcript])
+                connection.execute("INSERT INTO sessions(id,title,system,node) VALUES('branch-source','History','',?)",(node['id'],))
+            app.node_pools[node['id']].submit=lambda *a,**k:None
+            transactions=[0]
+            @contextmanager
+            def counted():
+                transactions[0]+=1
+                with original_connection() as connection:yield connection
+            app.db.connection=counted
+            def branch():
+                transactions[0]=0
+                job=app.submit('branch-source','Review the prior conversation',background=True)
+                history=app.db.history(job['session'])
+                assert history[:-1]==transcript
+                return transactions[0]
+            count,milliseconds=elapsed(branch,1)
+            results['background_snapshot']={'messages':len(transcript),'database_scopes':count,'ms':milliseconds}
         finally:app.close()
+    if (root/'table_analysis.py').is_file():
+        import table_analysis
+        with tempfile.TemporaryDirectory() as temp:
+            source=Path(temp)/'sales.csv';source.write_text('Region,Amount\n'+''.join(f'R{i%20},{i%1000/100:.2f}\n' for i in range(20000)))
+            query={'attachment_id':'a'*32,'operation':'aggregate','group_by':['Region'],
+                'metrics':[{'op':op,'column':'Amount'} for op in ('sum','mean','min','max','count')]}
+            options={'max_file_bytes':16*1024**2,'table_max_rows':100000,'table_max_groups':1000}
+            result,milliseconds=elapsed(lambda:table_analysis.analyze(source,query,options))
+            assert result['counts']['rows_matched']==20000 and result['rows'][0]==['R0','4900','4.9','0','9.8',1000]
+            results['table_metrics']={'rows':20000,'metrics':5,'groups':20,'ms':milliseconds}
+    evidence={'untrusted_source_data':True,'sources':[{
+        'source_id':f'S{i+1}','title':'Documentation','url':f'https://docs.example/{i}',
+        'text':'documented fact '*800,'links':['https://docs.example/install'],'fetched_at':'fixture'} for i in range(5)],
+        'errors':[],'search_results':[]}
+    result,milliseconds=elapsed(lambda:Harness.compact(evidence,2400))
+    assert len(json.dumps(result))<=2400 and all(s['source_id'] for s in result['sources'])
+    results['web_context_shaping']={'input_chars':len(json.dumps(evidence)),'budget':2400,'ms':milliseconds}
     config=teletype_config.Config(root/'teletype.json')
     def render():
         for _ in range(100000):

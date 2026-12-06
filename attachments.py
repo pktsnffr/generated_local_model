@@ -596,16 +596,14 @@ class AttachmentStore:
     def clone(self,identifiers,session):
         # Rows refer to immutable stored snapshots, so task branches need no byte copies.
         result=[]
-        for identifier in identifiers:
-            # Copy state under the same lock as conversion updates, including the
-            # transition from processing to ready for a pending background snapshot.
-            with self.db.connection() as database:
-                row=database.execute('SELECT * FROM attachments WHERE id=?',(identifier,)).fetchone()
-                if row:
-                    new=uuid.uuid4().hex
-                    database.execute('INSERT INTO attachments(id,session,name,state,error,text,metadata,image,path,active) VALUES(?,?,?,?,?,?,?,?,?,1)',
-                                     (new,session,row['name'],row['state'],row['error'],row['text'],row['metadata'],row['image'],row['path']))
-                    result.append(new)
+        # One transaction copies state under the preprocessing lock and keeps
+        # large parsed bodies inside SQLite rather than round-tripping via Python.
+        with self.db.connection() as database:
+            for identifier in identifiers:
+                new=uuid.uuid4().hex
+                if database.execute('''INSERT INTO attachments(id,session,name,state,error,text,metadata,image,path,active)
+                    SELECT ?,?,name,state,error,text,metadata,image,path,1 FROM attachments WHERE id=?''',
+                    (new,session,identifier)).rowcount:result.append(new)
         return result
 
     def close(self):

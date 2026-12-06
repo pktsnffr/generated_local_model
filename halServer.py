@@ -2,12 +2,10 @@
 """Persistent local model service and resource-aware launcher (Python 3.10+)."""
 
 import argparse
-import copy
-from Harness import Harness, WEB_TOOLS, DELEGATE_TOOL
+from Harness import Harness, WEB_TOOLS
 from attachments import AttachmentStore, IMAGES
 from model_routing import ImageManager
 from ollama_setup import ensure_ollama, find_ollama
-from artifacts import ArtifactStore
 from server_config import load_config, check_config, format_config, write_json as atomic_json
 from contextlib import contextmanager
 import http.client
@@ -34,7 +32,7 @@ def _json_object(data):
 
 
 class OllamaClient:
-    def __init__(self, host="http://127.0.0.1:11434", timeout=120.0):
+    def __init__(self, host="http://127.0.0.1:11434", timeout=120.0, force_cpu=False):
         if "://" not in host:
             host = "http://" + host
         try:
@@ -49,6 +47,7 @@ class OllamaClient:
             raise OllamaError("The Ollama host must not contain credentials, a query, or a fragment.")
         self.host = host.rstrip("/")
         self.timeout = timeout
+        self.force_cpu = force_cpu
 
     @contextmanager
     def _response(self, path, payload=None):
@@ -78,9 +77,7 @@ class OllamaClient:
             raise OllamaError(f"Invalid Ollama request: {exc}") from exc
 
     def list_models(self):
-        with self._response("/api/tags") as response:
-            result = _json_object(response.read())
-        models = result.get("models")
+        models = self.json("/api/tags").get("models")
         if not isinstance(models, list) or any(
             not isinstance(model, dict) or not isinstance(model.get("name"), str)
             for model in models
@@ -88,33 +85,36 @@ class OllamaClient:
             raise OllamaError("Ollama returned an invalid model list.")
         return sorted({model["name"] for model in models})
 
+    def json(self, path, payload=None):
+        with self._response(path, payload) as response:
+            return _json_object(response.read())
+
+    def _events(self, path, payload, complete=lambda event: event.get('done') is True):
+        """One NDJSON reader preserves final chunks and rejects incomplete streams."""
+        with self._response(path, payload) as response:
+            for line in response:
+                if not line.strip():
+                    continue
+                event = _json_object(line)
+                if path == '/api/chat':
+                    message = event.get("message", {})
+                    if not isinstance(message, dict) or not isinstance(message.get("content", ""), str):
+                        raise OllamaError("Ollama returned an invalid chat message.")
+                yield event
+                if complete(event):
+                    return
+        raise OllamaError(f"Ollama closed the {path} stream before it finished. Retry to resume.")
+
     def chat(self, model, messages, context_length=4096):
         payload = {"model": model, "messages": messages, "stream": True,
                    "options": {"num_ctx": context_length}}
-        with self._response("/api/chat", payload) as response:
-            for line in response:
-                if not line.strip():
-                    continue
-                event = _json_object(line)
-                message = event.get("message", {})
-                if not isinstance(message, dict) or not isinstance(message.get("content", ""), str):
-                    raise OllamaError("Ollama returned an invalid chat message.")
-                if message.get("content"):
-                    yield message["content"]
-                if event.get("done") is True:
-                    return
-        raise OllamaError("Ollama closed the chat stream before it finished. Please retry.")
+        for event in self._events('/api/chat', payload):
+            if event.get('message', {}).get('content'):
+                yield event['message']['content']
 
     def pull_model(self, model):
-        with self._response("/api/pull", {"model": model, "stream": True}) as response:
-            for line in response:
-                if not line.strip():
-                    continue
-                event = _json_object(line)
-                yield event
-                if event.get("status") == "success":
-                    return
-        raise OllamaError("Ollama closed the download stream before it finished. Retry to resume.")
+        yield from self._events('/api/pull', {'model': model, 'stream': True},
+                                lambda event: event.get('status') == 'success')
 
 
 # The transport above is retained from the original ollama_chat client.
@@ -464,14 +464,6 @@ class Manifest:
 
 
 class RuntimeClient(OllamaClient):
-    def __init__(self, host="http://127.0.0.1:11434", timeout=120, force_cpu=False):
-        super().__init__(host, timeout)
-        self.force_cpu = force_cpu
-
-    def json(self, path, payload=None):
-        with self._response(path, payload) as response:
-            return _json_object(response.read())
-
     def stream(self, model, messages, context=4096, tools=None):
         payload = dict(model=model, messages=messages, stream=True, keep_alive=-1,
                        options={"num_ctx": context, "num_predict": 2048})
@@ -479,17 +471,7 @@ class RuntimeClient(OllamaClient):
             payload["options"]["num_gpu"] = 0
         if tools:
             payload["tools"] = tools
-        with self._response("/api/chat", payload) as response:
-            for line in response:
-                if line.strip():
-                    item = _json_object(line)
-                    message = item.get("message", {})
-                    if not isinstance(message, dict) or not isinstance(message.get("content", ""), str):
-                        raise OllamaError("Invalid chat response")
-                    yield item
-                    if item.get("done") is True:
-                        return
-        raise OllamaError("Incomplete model stream")
+        yield from self._events('/api/chat', payload)
 
 
 class DemoClient:
@@ -725,11 +707,6 @@ class TokenBuffer:
         self.last_flush=self.clock() if current is None else current
 
 
-def tool(name, description, properties, required):
-    return {"type": "function", "function": {"name": name, "description": description,
-            "parameters": {"type": "object", "properties": properties, "required": required}}}
-
-
 SEARCH_TOOL = WEB_TOOLS[0]
 
 class Hal:
@@ -747,9 +724,8 @@ class Hal:
         parallel=self.harness.settings.get('max_parallel_jobs_per_model',4)
         self.node_pools = {n['id']: ThreadPoolExecutor(max_workers=parallel) for n in config['nodes']}
         self.attachments = AttachmentStore(state_dir,self.db)
-        self.artifacts = ArtifactStore(state_dir)
         self.images = ImageManager(state_dir,workers,self.stopping)
-        self.images.artifacts = self.artifacts
+        self.artifacts = self.images.artifacts
         self.harness.startup(demo=config.get("demo",False))
 
     def node(self, node_id=None):
@@ -784,20 +760,19 @@ class Hal:
                 original = self.db.history(session)
                 session = self.session("Task: " + prompt[:80], self.system(session),origin["id"])
                 identifiers=self.attachments.clone(identifiers,session)
-                for message in original:
-                    # A delegated snapshot may end in a pending tool call. Flatten
-                    # snapshots to text so the child never sees an unmatched tool chain.
-                    if message["role"] in ("user", "assistant") and message.get("content"):
-                        self.db.message(session, {"role": message["role"], "content": message["content"]})
+                # Copy text in one transaction; pending tool chains stay out of
+                # the branch and lifetime history does not require one fsync/row.
+                with self.db.connection() as database:
+                    database.executemany('INSERT INTO messages(session,role,payload) VALUES(?,?,?)',
+                        ((session,m['role'],json.dumps({'role':m['role'],'content':m['content']}))
+                         for m in original if m['role'] in ('user','assistant') and m.get('content')))
             elif self.db.rows("SELECT id FROM jobs WHERE session=? AND state IN ('queued','running','waiting_approval','waiting_upload')", (session,)):
                 raise ValueError("This session has an active turn; use /task for concurrent work")
             jid = uuid.uuid4().hex[:12]
-            self.db.execute("INSERT INTO jobs(id,request_id,session,node,prompt,state,created) VALUES(?,?,?,?,?,'queued',?)",
-                            (jid, request_id, session, target["id"], prompt, now()))
-            self.db.execute("UPDATE jobs SET attachment_ids=?,origin_node=?,image_request=? WHERE id=?",
-                            (json.dumps(identifiers),origin['id'],json.dumps(image_request) if image_request else None,jid))
-            if web_request is not None:
-                self.db.execute("UPDATE jobs SET web_request=? WHERE id=?", (json.dumps(web_request),jid))
+            self.db.execute("""INSERT INTO jobs(id,request_id,session,node,prompt,state,created,attachment_ids,origin_node,image_request,web_request)
+                            VALUES(?,?,?,?,?,'queued',?,?,?,?,?)""",
+                            (jid,request_id,session,target['id'],prompt,now(),json.dumps(identifiers),origin['id'],
+                             json.dumps(image_request) if image_request else None,json.dumps(web_request) if web_request else None))
             self.db.message(session, {"role": "user", "content": prompt})
             self.node_pools[target["id"]].submit(self._run, jid, target, session)
             return self.db.rows("SELECT * FROM jobs WHERE id=?", (jid,))[0]
@@ -828,7 +803,7 @@ class Hal:
             if not row: raise ValueError('Unknown or resolved upload request')
             if not cancelled and not identifiers: raise ValueError('Select files or cancel the upload')
             for i in identifiers:
-                file=database.execute('SELECT * FROM attachments WHERE id=? AND session=?',(i,row['session'])).fetchone()
+                file=database.execute('SELECT name FROM attachments WHERE id=? AND session=?',(i,row['session'])).fetchone()
                 if not file: raise ValueError('Attachment does not belong to the requested conversation')
                 if row['kind']=='image' and Path(file['name']).suffix.lower() not in IMAGES:
                     raise ValueError('This request needs an image')
@@ -1095,15 +1070,15 @@ def handler_for(hal, token):
                     return self.reply(200,{'ok':True})
                 if self.command=='GET' and path.path.startswith('/artifacts/'):
                     artifact_path,descriptor=hal.artifacts.resolve(path.path.rsplit('/',1)[-1])
-                    raw=artifact_path.read_bytes()
                     self.send_response(200)
                     self.send_header('Content-Type',descriptor['mime_type'])
                     self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+parse.quote(descriptor['name'],safe=''))
                     self.send_header('ETag','"'+descriptor['sha256']+'"')
-                    self.send_header('Content-Length',str(len(raw)))
+                    self.send_header('Content-Length',str(descriptor['size_bytes']))
                     self.send_header('Cache-Control','no-store')
                     self.end_headers()
-                    try: self.wfile.write(raw)
+                    try:
+                        with artifact_path.open('rb') as source:shutil.copyfileobj(source,self.wfile,65536)
                     except (BrokenPipeError,ConnectionResetError): pass
                     return
                 if self.command=='POST' and path.path=='/sessions/model':

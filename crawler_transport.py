@@ -1,7 +1,6 @@
 """CURVE ZeroMQ RPC and SSH provisioning for the satellite crawler."""
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shlex

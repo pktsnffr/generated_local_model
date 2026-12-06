@@ -13,6 +13,7 @@ import time
 import uuid
 
 from server_config import section, write_json as private_json
+from artifacts import ArtifactStore
 
 IMAGE_TOOL={'type':'function','function':{'name':'generate_image','description':
     'Generate a new image using the configured local image model, then return to this chat model. Never claim success without the returned artifact.',
@@ -38,7 +39,7 @@ def route_vision(original,nodes,needs_image):
 
 class ImageManager:
     def __init__(self,state_dir,workers,stop):
-        self.root=Path(state_dir)/'generated';self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
+        self.artifacts=ArtifactStore(state_dir);self.root=self.artifacts.root
         path=Path(state_dir)/'server.json'
         options=section(state_dir,'images')
         self.options,self.path,self.workers,self.stop=options,path,workers,stop
@@ -113,8 +114,7 @@ class ImageManager:
                     decoded.verify()
                 artifact={'id':identifier,'name':'generated-'+identifier+'.png','url':'/artifacts/'+identifier,
                           'model':options['model'],'seed':request['seed'],'width':width,'height':height}
-                private_json(folder/'artifact.json',artifact)
-                if hasattr(self,'artifacts'): artifact=self.artifacts.register_image(artifact)
+                artifact=self.artifacts.register_image(artifact)
                 emit('artifact',artifact)
             except Exception as exc:
                 failure=exc
@@ -131,10 +131,7 @@ class ImageManager:
         return artifact
 
     def artifact_path(self,identifier):
-        if not re.fullmatch(r'[0-9a-f]{32}',identifier): raise ValueError('Invalid artifact ID')
-        path=self.root/identifier/'image.png'
-        if not (path.parent/'artifact.json').is_file() or not path.is_file(): raise ValueError('Unknown artifact')
-        return path
+        return self.artifacts.resolve(identifier)[0]
 
 
 # This module is also the isolated image worker. Heavy model libraries stay lazy,

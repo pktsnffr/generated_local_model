@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import attachments
 from openpyxl import Workbook
 from halServer import Store, TokenBuffer
+from Harness import Harness
 from tests.test_hal import service, Scripted, answer, finished, until
 from tests.test_uploads_routing import ready
 
@@ -24,6 +25,32 @@ def query_log(database):
 
 
 class AttachmentHotPathTests(unittest.TestCase):
+    def test_background_snapshot_keeps_order_scope_and_immutable_attachment_data(self):
+        with service() as (app,client,_):
+            source=app.session();other=app.session();messages=[]
+            with app.db.connection() as database:
+                for i in range(100):
+                    for role in ('user','assistant'):
+                        message={'role':role,'content':f'{i}: {role} content'};messages.append(message)
+                        database.execute('INSERT INTO messages(session,role,payload) VALUES(?,?,?)',(source,role,json.dumps(message)))
+                database.execute('INSERT INTO messages(session,role,payload) VALUES(?,?,?)',
+                    (source,'tool',json.dumps({'role':'tool','content':'private intermediate result'})))
+                for identifier,session in [('a'*32,source),('b'*32,other)]:
+                    database.execute("INSERT INTO attachments(id,session,name,state,text,metadata,path) VALUES(?,?,?,'ready',?,?,?)",
+                        (identifier,session,'report.txt','Report evidence '*10000,'{"sha256":"fixture"}','/private/snapshot/'+identifier))
+            job=client.call('/jobs',{'session':source,'prompt':'Review the prior conversation.','background':True})
+            self.assertEqual(finished(client,job['id'])['state'],'completed')
+            history=app.db.history(job['session'])
+            self.assertEqual(history[:len(messages)],messages)
+            self.assertEqual(len(history),len(messages)+2)
+            self.assertTrue(all('private intermediate' not in m['content'] for m in history))
+            clone=app.attachments.list(job['session']);self.assertEqual(len(clone),1)
+            self.assertNotEqual(clone[0]['id'],'a'*32);self.assertEqual(clone[0]['metadata']['sha256'],'fixture')
+            app.db.execute("UPDATE attachments SET active=0 WHERE id=?",('a'*32,))
+            evidence=app.attachments.evidence([clone[0]['id']],'Report',1000)
+            self.assertIn('Report evidence',evidence['text'])
+            self.assertEqual(len(app.db.history(other)),0)
+
     def test_metadata_batch_has_one_query_no_document_bodies_and_preserves_order(self):
         with service() as (app,_,_):
             sid=app.session();other=app.session()
@@ -203,6 +230,30 @@ class StreamBatchTests(unittest.TestCase):
             events=app.db.rows('SELECT kind,payload FROM events WHERE job=? ORDER BY id',(job['id'],))
             self.assertEqual(''.join(json.loads(row['payload']) for row in events if row['kind']=='token'),'Partial answer')
             self.assertEqual(events[-1]['kind'],'failed')
+
+
+class ContextShapingTests(unittest.TestCase):
+    def test_bulk_compaction_preserves_source_labels_navigation_and_original_data(self):
+        for body in ('Documented fact. '*700,'文書の事実。'*1200,'Quoted "text"\n'*700):
+            original={'untrusted_source_data':True,'sources':[dict(source_id=f'S{i}',url=f'https://docs.example/{i}',
+                text=body,title='Docs',links=['https://docs.example/install']) for i in range(5)]}
+            result=Harness.compact(original,3000)
+            self.assertLessEqual(len(json.dumps(result)),3000)
+            self.assertEqual([s['source_id'] for s in result['sources']],['S0','S1','S2','S3','S4'])
+            self.assertTrue(all(s['links']==['https://docs.example/install'] for s in result['sources']))
+            self.assertTrue(all(s['text']==body for s in original['sources']))
+
+    def test_bulk_table_compaction_preserves_whole_numbers_row_alignment_and_counts(self):
+        value='12345678901234567890.00000000000000000001'
+        original={'untrusted_table_data':True,'operation':'select','columns':['Value'],'rows':[[value] for _ in range(100)],
+            'source_rows':list(range(2,102)),'counts':{'rows_matched':100}}
+        result=Harness.compact(original,1000)
+        self.assertLessEqual(len(json.dumps(result)),1000)
+        self.assertEqual(result['counts'],{'rows_matched':100})
+        self.assertTrue(result['preview_truncated']);self.assertTrue(result['rows'])
+        self.assertTrue(all(row==[value] for row in result['rows']))
+        self.assertEqual(result['source_rows'],list(range(2,len(result['rows'])+2)))
+        self.assertEqual(len(original['rows']),100)
 
 
 if __name__=='__main__': unittest.main()
