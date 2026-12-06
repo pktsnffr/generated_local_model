@@ -16,10 +16,12 @@ import uuid
 from teletype_config import Config, DEFAULT_PATH, printable
 from attachments import collect_paths, path_arguments
 
+ACTIVE = ('queued','running','waiting_approval','waiting_upload')
+
 DEFAULT_STATE = Path(os.environ.get("HAL_STATE_DIR", "~/.local/state/halServer")).expanduser()
 HELP = """/help                    Commands
 /status                  Server, models, GPU roles and pending search requests
-/upload PATH [PATH...]    Attach files or a directory; quoted paths are supported
+/upload PATH [-- PROMPT]  Attach files/directory and optionally run a prompt
 /files [ID]              List attachments or show conversion details
 /detach ID               Exclude an attachment from future prompts
 /models | /model NODE    List or select a running chat model
@@ -34,8 +36,9 @@ HELP = """/help                    Commands
 /jobs                    List task IDs, states and results
 /watch ID                Replay/stream a job; Ctrl+C detaches from it
 /approve ID | /deny ID    Answer one model's web-search permission request
-/search QUERY            Crawl web results and answer with their evidence
-/browse URL              Read a page and incorporate it into the answer
+/search QUERY            Optional shortcut; models can research ordinary prompts
+/browse URL              Optional shortcut for reading a page
+/cancel-upload ID        Cancel a model's pending upload request
 /config                  Show appearance configuration path and validation status
 /catalog                 List manifest entries (setup filters by hardware)
 /update                  Poll the current model catalog in the background
@@ -104,6 +107,7 @@ class Terminal:
         self.output_lock = threading.Lock()
         self.notified, self.finished = set(), set()
         self.artifacts_seen=set()
+        self.upload_notified=set()
 
     def say(self, text="", end="\n"):
         with self.output_lock:
@@ -116,7 +120,8 @@ class Terminal:
         self.say("Appearance configuration reloaded." if event['ok'] else
                  "Configuration rejected; keeping last valid settings: "+event['error'])
 
-    def upload(self,paths):
+    def upload(self,paths,session=None):
+        session=session or self.session
         if isinstance(paths,str):
             raw=Path(paths).expanduser()
             paths=[raw] if raw.exists() else path_arguments(paths)
@@ -128,12 +133,12 @@ class Terminal:
             self.say('Uploading '+name+'…')
             content=path.read_bytes()
             if len(content)>limits['max_file_bytes']: raise ValueError('File grew beyond the upload limit')
-            value=self.client.call('/uploads',{'session':self.session,'name':name,'data':base64.b64encode(content).decode()},timeout=30)
+            value=self.client.call('/uploads',{'session':session,'name':name,'data':base64.b64encode(content).decode()},timeout=30)
             identifiers.append(value['id'])
         self.say('Preprocessing on halServer; closing this terminal leaves the uploads intact.')
         done=set()
         while not self.closed.is_set():
-            rows=self.client.call('/uploads?'+parse.urlencode({'session':self.session}))
+            rows=self.client.call('/uploads?'+parse.urlencode({'session':session}))
             pending=[row for row in rows if row['id'] in identifiers and row['id'] not in done]
             for row in pending:
                 if row['state'] in ('ready','failed'):
@@ -143,6 +148,31 @@ class Terminal:
             if len(done)==len(identifiers): break
             self.closed.wait(.2)
         if skipped: self.say(f'Skipped {len(skipped)} unsupported or symbolic-link entries.')
+        return identifiers
+
+    def select_upload(self,value):
+        self.say('\n'+value['message']+'\nSelect '+value['kind']+' by entering quoted paths, or press Enter to cancel.')
+        text=self.read_line().strip()
+        if not text or text.lower() in ('cancel','/cancel'): return []
+        if text.startswith('/upload '): text=text[8:].strip()
+        return self.dropped_paths(text) or path_arguments(text)
+
+    def handle_upload_request(self,value):
+        # Replayed events may describe an already fulfilled request.
+        pending=self.client.call('/status').get('upload_requests',[])
+        if not any(r['id']==value['id'] for r in pending): return
+        try:
+            paths=self.select_upload(value)
+            if self.closed.is_set(): return
+            identifiers=self.upload(paths,value['session']) if paths else []
+            if self.closed.is_set(): return
+            self.client.call('/uploads/respond',{'id':value['id'],'attachment_ids':identifiers,'cancelled':not identifiers})
+        except (EOFError,KeyboardInterrupt):
+            self.say('\nDetached from upload selection; /watch '+value['job']+' resumes it.')
+            raise
+        except (ValueError,OSError) as exc:
+            self.say('Upload error: '+str(exc)+'. Use /watch '+value['job']+' to retry, or /cancel-upload '+value['id']+'.')
+            raise ValueError('The task is still waiting for an upload') from exc
 
     def artifact(self,value):
         identifier=value.get('id','')
@@ -170,6 +200,10 @@ class Terminal:
                 self.notified.add(item["id"])
                 self.say(f"\nWEB PERMISSION | {item['node']} | {item['query']}\n"
                          f"  /approve {item['id']}  or  /deny {item['id']}")
+        for item in status.get('upload_requests',[]):
+            if item['id'] not in self.upload_notified:
+                self.upload_notified.add(item['id'])
+                self.say(f"\nUPLOAD REQUEST | {item['message']}\n  /watch {item['job']} to select files, or /cancel-upload {item['id']}")
 
     def monitor(self):
         while not self.closed.wait(self.config.snapshot()["monitor_seconds"]):
@@ -177,7 +211,7 @@ class Terminal:
                 status = self.client.call("/status")
                 self.permissions(status)
                 for item in status["jobs"]:
-                    if self.config.snapshot()["show_task_notifications"] and item["state"] not in ("queued", "running", "waiting_approval") and item["id"] not in self.finished:
+                    if self.config.snapshot()["show_task_notifications"] and item["state"] not in ACTIVE and item["id"] not in self.finished:
                         self.finished.add(item["id"])
                         self.say(f"\nTASK {item['id']} {item['state']} | /watch {item['id']}")
             except ValueError:
@@ -200,7 +234,7 @@ class Terminal:
             self.say(f"  {node['role']:<9} {node['id']} | {node['model']} | {devices} | {node.get('tokens_per_second', 0)} tok/s")
         self.say("  Manifest update: " + ("running" if state["manifest_updating"] else "idle"))
         for job in state["jobs"]:
-            if job["state"] in ("queued", "running", "waiting_approval"):
+            if job["state"] in ACTIVE:
                 self.say(f"  Active task {job['id']} | {job['node']} | {job['state']} | /watch {job['id']}")
         if state.get('harness'):
             remote=state['harness']['satellite']
@@ -227,6 +261,11 @@ class Terminal:
                         if data['state']=='switching': self.say('\nUsing '+data['to']+' for this request…')
                         elif data['state']=='restored': self.say('\nReturned to '+data['to']+'.')
                         elif data['state']=='restore_failed': self.say('\nChat model reload failed: '+'; '.join(data.get('errors',[])))
+                    elif event['kind']=='upload_request':
+                        self.handle_upload_request(data)
+                    elif event['kind']=='context_status':
+                        if data.get('message'): self.say('\n'+data['message'])
+                        for message in data.get('errors',[]): self.say('\nAttachment unavailable: '+message)
                     elif event["kind"] == "web_status":
                         messages={"crawling":"Reading web sources…", "received":"Sources received; preparing an answer…",
                                   "failed":"Web lookup unavailable; continuing with that limitation."}
@@ -240,7 +279,7 @@ class Terminal:
                         self.say()
                         return
                 job = self.client.call("/jobs/" + parse.quote(jid, safe=""))
-                if job["state"] not in ("queued", "running", "waiting_approval") and len(records) < 500:
+                if job["state"] not in ACTIVE and len(records) < 500:
                     # Fetch again when a job completed between event and state reads.
                     more = self.client.call("/events?" + parse.urlencode({"job": jid, "after": cursor}))
                     if more:
@@ -248,6 +287,8 @@ class Terminal:
                     self.say("\n" + (job["error"] or job["result"]))
                     return
                 status = self.client.call("/status")
+                for value in status.get('upload_requests',[]):
+                    if value['job']==jid: self.handle_upload_request(value)
                 self.permissions(status)
                 if any(a["job"] == jid for a in status["approvals"]):
                     self.say("\nTask waiting for search permission. Reply with /approve or /deny; /watch resumes output.")
@@ -269,7 +310,12 @@ class Terminal:
             self.say(HELP)
         elif command == '/upload':
             if not arg: raise ValueError('Usage: /upload PATH [PATH...]')
-            self.upload(arg)
+            paths,separator,prompt=arg.partition(' -- ')
+            self.upload(paths)
+            if separator and prompt.strip(): self.chat(prompt.strip())
+        elif command=='/cancel-upload':
+            self.client.call('/uploads/respond',{'id':arg,'cancelled':True})
+            self.say('Upload cancelled; the model will receive that result.')
         elif command=='/files':
             rows=self.client.call('/uploads?'+parse.urlencode({'session':self.session}))
             if arg:
@@ -377,7 +423,7 @@ class Terminal:
                 self.say(title)
         self.say("Appearance configuration: "+str(self.config.path))
         initial = self.status()
-        self.finished.update(j["id"] for j in initial["jobs"] if j["state"] not in ("queued", "running", "waiting_approval"))
+        self.finished.update(j["id"] for j in initial["jobs"] if j["state"] not in ACTIVE)
         sessions = self.client.call("/sessions")
         if self.session and self.session not in {x["id"] for x in sessions}:
             raise ValueError("Unknown --session; use /sessions to list conversations")

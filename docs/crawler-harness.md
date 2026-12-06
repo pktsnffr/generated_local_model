@@ -1,6 +1,7 @@
 # Remote web crawler and model harness
 
-`Harness.py` owns the web instructions, tools, approval policy and context shaping.
+`Harness.py` owns model-chosen web/upload tools, vision preparation, approval policy
+and per-turn context shaping. See [ordinary-prompt workflows](context-workflows.md).
 `crawler_transport.py` handles ZeroMQ and startup provisioning. `satellite.py` runs
 on the satellite and is the only component that fetches web pages for model tools.
 
@@ -25,7 +26,9 @@ halServer normally, then open Teletype. Use `/status` to see crawler readiness.
 
 - `/search query` searches and reads a bounded set of result pages before generation.
 - `/browse https://example.org/page` reads a page before generation.
-- For ordinary chat, the model can request `web_search` or `web_crawl` itself.
+- For ordinary chat, the model decides whether unfamiliar software, missing facts,
+  version details or requested sources need `web_search` or `web_crawl`. It can
+  follow documentation links from one result to the next without a user command.
 - The harness waits for the reply, stores complete evidence in SQLite events,
   compacts source text for context, and resumes the model. Users never copy tool
   output between applications.
@@ -34,7 +37,9 @@ halServer normally, then open Teletype. Use `/status` to see crawler readiness.
 - On a fetch or communication failure, the model receives an error result so it
   can explain the limitation. There is no direct-browsing fallback on the model host.
 
-`ask` remains the default web policy. Set `web_permission` to `allow` for automatic
+`ask` remains the default web policy: one decision covers that job's follow-up
+searches and page reads. A new prompt or delegated job needs a new decision.
+Set `web_permission` to `allow` for automatic
 browsing without permission prompts, or `deny` to prevent crawler calls. This
 setting is in `STATE/harness.json`; restart halServer to apply harness edits.
 Teletype's appearance config is separate and reloads without a restart.
@@ -50,6 +55,7 @@ The checked-in `harness.json` is the default template. First start copies it int
 | `enabled` | Enable web tools and normal-startup satellite checks |
 | `web_permission` | `ask`, `allow`, or `deny` |
 | `max_tool_rounds` | Maximum model tool iterations per turn (1–16) |
+| `upload_timeout_seconds` | Maximum upload-selection or preprocessing wait (1–3600; default 900); inherited by older configs |
 | `max_pages` | Attempted pages per crawl (1–5), including failures |
 | `max_chars_per_page` | Maximum extracted text per page (200–12000) |
 | `context_chars` | Maximum evidence JSON size injected per result; also constrained by context size |
@@ -190,13 +196,15 @@ emulator controls its own font/colors, so use the native window for those settin
 
 ## Verification
 
-**66 tests passed.** See [automated test output](test-evidence/crawler-unittest.txt).
+**105 tests passed.** See [current automated output](test-evidence/context-workflows-unittest.txt).
 The suite exercises actual CURVE-encrypted ZeroMQ TCP messages, local HTTP pages,
 HTML extraction, robots restrictions, redirects, private-target rejection, bounded
 context injection, full evidence retention, concurrent RPCs, health reuse,
 timeouts, authentication failures and live configuration edits. A real Teletype
 subprocess runs `/search` through the HTTP control API, harness, ZeroMQ crawler,
-and back into a scripted model's context and answer.
+and back into a scripted model's context and answer. The current suite also runs
+ordinary prompts through model-selected searches, documentation-link reads,
+conversational uploads, reconnect/resume, and vision-before-reasoning workflows.
 
 The package index was unavailable in this workspace. Tests used PyZMQ 27.1.0's
 CFFI backend built from its [pinned upstream source](https://github.com/zeromq/pyzmq/tree/425a21fd2ae3bc50d81176ff9a8253af3535a3d4),

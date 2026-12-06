@@ -160,13 +160,16 @@ class AttachmentTests(unittest.TestCase):
         with service() as (app,client,_):
             sid=client.call('/sessions',{})['id']
             app.db.execute("INSERT INTO attachments(id,session,name,state) VALUES('pending',?,'x.txt','processing')",(sid,))
-            with self.assertRaises(ValueError): client.call('/jobs',{'session':sid,'prompt':'read files'})
+            job=client.call('/jobs',{'session':sid,'prompt':'read files'})
             self.assertEqual(client.call('/uploads?session='+sid)[0]['state'],'processing')
+            self.assertEqual(json.loads(job['attachment_ids']),['pending'])
+            app.db.execute("UPDATE attachments SET state='ready',text='Ready after preprocessing' WHERE id='pending'")
+            self.assertEqual(finished(client,job['id'])['state'],'completed')
 
 
 class ModelSelectionTests(unittest.TestCase):
     def test_vision_routing_returns_to_original_session_selection(self):
-        first=Scripted([answer('Back on chat.')]);vision=Scripted([answer('I can inspect the image.')])
+        first=Scripted([answer('Here is my reasoning from the image observations.'),answer('Back on chat.')]);vision=Scripted([answer('I can inspect the image.')])
         nodes=[dict(node(),vision=False),dict(node('vision','Slave-1'),vision=True)]
         with service(nodes=nodes,clients={'node-1':first,'vision':vision}) as (app,client,_):
             sid=client.call('/sessions',{})['id']
@@ -175,13 +178,14 @@ class ModelSelectionTests(unittest.TestCase):
             file=client.call('/uploads',{'session':sid,'name':'image.png','data':encoded(buf.getvalue())})
             ready(client,sid)
             job=client.call('/jobs',{'session':sid,'prompt':'Inspect this image'})
-            self.assertEqual(finished(client,job['id'])['node'],'vision')
+            self.assertEqual(finished(client,job['id'])['node'],'node-1')
             self.assertEqual(client.call('/sessions')[0]['node'],'node-1')
             self.assertIn('images',vision.calls[0][1][-1])
+            self.assertIn('I can inspect the image.',str(first.calls[0][1]))
             client.call('/uploads/detach',{'session':sid,'id':file['id']})
             job=client.call('/jobs',{'session':sid,'prompt':'Continue our chat'})
             self.assertEqual(finished(client,job['id'])['node'],'node-1')
-            self.assertEqual(len(first.calls),1)
+            self.assertEqual(len(first.calls),2)
 
     def test_selected_model_persists_and_rejects_unknown_models(self):
         nodes=[node(),node('second','Slave-1')]

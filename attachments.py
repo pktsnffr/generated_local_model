@@ -227,7 +227,7 @@ class AttachmentStore:
     def _process(self,identifier,source):
         try:
             if self.stop.is_set(): raise ValueError('Server stopping')
-            self.db.execute("UPDATE attachments SET state='processing' WHERE id=?",(identifier,))
+            self.db.execute("UPDATE attachments SET state='processing' WHERE path=?",(str(source),))
             request_file=source.with_name('request.json');result_file=source.with_name('result.json')
             private_json(request_file,{'path':str(source),'options':self.options})
             env=os.environ.copy()
@@ -250,10 +250,10 @@ class AttachmentStore:
             if public_metadata.pop('docling',None) is not None: public_metadata['structure_available']=True
             old.update(public_metadata,parser=value['parser'],warnings=value['warnings'],truncated=value['truncated'])
             private_json(source.with_name('parsed.json'),value)
-            self.db.execute("UPDATE attachments SET state='ready',text=?,metadata=?,image=? WHERE id=?",
-                            (value['text'],json.dumps(old),value.get('image'),identifier))
+            self.db.execute("UPDATE attachments SET state='ready',text=?,metadata=?,image=? WHERE path=?",
+                            (value['text'],json.dumps(old),value.get('image'),str(source)))
         except Exception as exc:
-            self.db.execute("UPDATE attachments SET state='failed',error=? WHERE id=?",(str(exc)[:1000],identifier))
+            self.db.execute("UPDATE attachments SET state='failed',error=? WHERE path=?",(str(exc)[:1000],str(source)))
 
     def get(self,identifier,session):
         values=self.db.rows('SELECT * FROM attachments WHERE id=? AND session=?',(identifier,session))
@@ -267,10 +267,10 @@ class AttachmentStore:
     def list(self,session):
         return [self.public(row) for row in self.db.rows('SELECT * FROM attachments WHERE session=? ORDER BY rowid',(session,))]
 
-    def snapshot(self,session):
+    def snapshot(self,session,include_pending=False):
         rows=self.db.rows('SELECT * FROM attachments WHERE session=? AND active=1 ORDER BY rowid',(session,))
-        if any(r['state'] in ('queued','processing') for r in rows): raise ValueError('Attachments are still preprocessing; wait for /files to show ready')
-        return [r['id'] for r in rows if r['state']=='ready']
+        if not include_pending and any(r['state'] in ('queued','processing') for r in rows): raise ValueError('Attachments are still preprocessing; wait for /files to show ready')
+        return [r['id'] for r in rows if r['state']=='ready' or include_pending]
 
     def evidence(self,identifiers,prompt,budget,vision=False):
         words=set(re.findall(r'\w{3,}',prompt.lower()))
@@ -303,12 +303,15 @@ class AttachmentStore:
         # Rows refer to immutable stored snapshots, so task branches need no byte copies.
         result=[]
         for identifier in identifiers:
-            rows=self.db.rows('SELECT * FROM attachments WHERE id=?',(identifier,))
-            if rows:
-                row=rows[0];new=uuid.uuid4().hex
-                self.db.execute('INSERT INTO attachments(id,session,name,state,error,text,metadata,image,path,active) VALUES(?,?,?,?,?,?,?,?,?,1)',
-                                (new,session,row['name'],row['state'],row['error'],row['text'],row['metadata'],row['image'],row['path']))
-                result.append(new)
+            # Copy state under the same lock as conversion updates, including the
+            # transition from processing to ready for a pending background snapshot.
+            with self.db.connection() as database:
+                row=database.execute('SELECT * FROM attachments WHERE id=?',(identifier,)).fetchone()
+                if row:
+                    new=uuid.uuid4().hex
+                    database.execute('INSERT INTO attachments(id,session,name,state,error,text,metadata,image,path,active) VALUES(?,?,?,?,?,?,?,?,?,1)',
+                                     (new,session,row['name'],row['state'],row['error'],row['text'],row['metadata'],row['image'],row['path']))
+                    result.append(new)
         return result
 
     def close(self):

@@ -3,9 +3,9 @@
 
 import argparse
 import copy
-from Harness import Harness, WEB_TOOLS
-from attachments import AttachmentStore
-from model_routing import ImageManager, IMAGE_INSTRUCTIONS, image_intent, route_vision
+from Harness import Harness, WEB_TOOLS, DELEGATE_TOOL
+from attachments import AttachmentStore, IMAGES
+from model_routing import ImageManager
 from contextlib import contextmanager
 import http.client
 import json
@@ -139,7 +139,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_STATE = Path(os.environ.get("HAL_STATE_DIR", "~/.local/state/halServer")).expanduser()
 BASIC_QUANTS = ["Q4_K_M", "Q8_0"]
 FLOAT_TYPES = ["F16", "BF16", "F32"]
-ACTIVE = ("queued", "running", "waiting_approval")
+ACTIVE = ("queued", "running", "waiting_approval", "waiting_upload")
 
 
 def now():
@@ -641,6 +641,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, job TEXT, kind TEXT, payload TEXT);
                 CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY, job TEXT, node TEXT, query TEXT,
                     state TEXT, created TEXT);
+                CREATE TABLE IF NOT EXISTS upload_requests(id TEXT PRIMARY KEY, job TEXT, session TEXT,
+                    kind TEXT, message TEXT, state TEXT, attachment_ids TEXT DEFAULT '[]');
             ''')
             if "web_request" not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
                 db.execute("ALTER TABLE jobs ADD COLUMN web_request TEXT")
@@ -649,8 +651,9 @@ class Store:
                     db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
             if 'node' not in {row[1] for row in db.execute("PRAGMA table_info(sessions)")}:
                 db.execute("ALTER TABLE sessions ADD COLUMN node TEXT")
-            db.execute("UPDATE jobs SET state='interrupted', error='halServer restarted; resubmit explicitly' WHERE state IN ('queued','running','waiting_approval')")
+            db.execute("UPDATE jobs SET state='interrupted', error='halServer restarted; resubmit explicitly' WHERE state IN ('queued','running','waiting_approval','waiting_upload')")
             db.execute("UPDATE approvals SET state='expired' WHERE state='pending'")
+            db.execute("UPDATE upload_requests SET state='expired' WHERE state IN ('pending','submitted')")
 
     @contextmanager
     def connection(self):
@@ -692,11 +695,6 @@ def tool(name, description, properties, required):
 
 
 SEARCH_TOOL = WEB_TOOLS[0]
-DELEGATE_TOOL = tool("delegate", "Ask a Slave for independent reasoning; returns its answer. Slaves cannot delegate further.",
-                     {"task": {"type": "string"}, "node": {"type": "string", "description": "Slave node ID"}}, ["task", "node"])
-
-
-
 
 class Hal:
     def __init__(self, config, state_dir, workers):
@@ -733,11 +731,11 @@ class Hal:
         sessions=self.db.rows("SELECT * FROM sessions WHERE id=?", (session,))
         if not sessions: raise ValueError("Unknown session")
         origin=self.node(node or sessions[0]['node'])
-        identifiers=self.attachments.snapshot(session)
-        if image_request is None and self.images.options['route_explicit_prompts'] and image_intent(prompt):
-            image_request={'prompt':prompt}
+        identifiers=self.attachments.snapshot(session,include_pending=True)
+        if image_request is None:
+            image_request=self.harness.image_request(prompt,identifiers,self.images.options)
         if image_request is not None: image_request=self.images.validate_request(image_request)
-        target=origin if image_request else route_vision(origin,self.config['nodes'],self.attachments.has_images(identifiers))
+        target=origin
         request_id = request_id or uuid.uuid4().hex
         with self.submit_lock:
             previous = self.db.rows("SELECT * FROM jobs WHERE request_id=?", (request_id,))
@@ -752,7 +750,7 @@ class Hal:
                     # snapshots to text so the child never sees an unmatched tool chain.
                     if message["role"] in ("user", "assistant") and message.get("content"):
                         self.db.message(session, {"role": message["role"], "content": message["content"]})
-            elif self.db.rows("SELECT id FROM jobs WHERE session=? AND state IN ('queued','running','waiting_approval')", (session,)):
+            elif self.db.rows("SELECT id FROM jobs WHERE session=? AND state IN ('queued','running','waiting_approval','waiting_upload')", (session,)):
                 raise ValueError("This session has an active turn; use /task for concurrent work")
             jid = uuid.uuid4().hex[:12]
             self.db.execute("INSERT INTO jobs(id,request_id,session,node,prompt,state,created) VALUES(?,?,?,?,?,'queued',?)",
@@ -772,16 +770,36 @@ class Hal:
         selected=self.node(node_id)
         with self.submit_lock:
             if not self.db.rows('SELECT id FROM sessions WHERE id=?',(session,)): raise ValueError('Unknown session')
-            if self.db.rows("SELECT id FROM jobs WHERE session=? AND state IN ('queued','running','waiting_approval')",(session,)):
+            if self.db.rows("SELECT id FROM jobs WHERE session=? AND state IN ('queued','running','waiting_approval','waiting_upload')",(session,)):
                 raise ValueError('Wait for this conversation job to finish before selecting a model')
             self.db.execute('UPDATE sessions SET node=? WHERE id=?',(selected['id'],session))
         return {'node':selected['id'],'model':selected['model']}
 
+    def respond_upload(self,body):
+        identifier=body.get('id')
+        cancelled=body.get('cancelled',False)
+        identifiers=body.get('attachment_ids',[])
+        if (not isinstance(identifier,str) or not re.fullmatch(r'[0-9a-f]{12}',identifier)
+                or type(cancelled) is not bool or not isinstance(identifiers,list) or len(identifiers)>self.attachments.options['max_batch_files']):
+            raise ValueError('Invalid upload response')
+        if any(not isinstance(i,str) for i in identifiers) or len(set(identifiers))!=len(identifiers):
+            raise ValueError('Invalid attachment IDs')
+        with self.db.connection() as database:
+            row=database.execute("SELECT * FROM upload_requests WHERE id=? AND state='pending'",(identifier,)).fetchone()
+            if not row: raise ValueError('Unknown or resolved upload request')
+            if not cancelled and not identifiers: raise ValueError('Select files or cancel the upload')
+            for i in identifiers:
+                file=database.execute('SELECT * FROM attachments WHERE id=? AND session=?',(i,row['session'])).fetchone()
+                if not file: raise ValueError('Attachment does not belong to the requested conversation')
+                if row['kind']=='image' and Path(file['name']).suffix.lower() not in IMAGES:
+                    raise ValueError('This request needs an image')
+            database.execute('UPDATE upload_requests SET state=?,attachment_ids=? WHERE id=?',
+                ('cancelled' if cancelled else 'submitted',json.dumps(identifiers),identifier))
+        return {'ok':True}
+
     def _run(self, jid, node, session):
         job=self.db.rows('SELECT * FROM jobs WHERE id=?',(jid,))[0]
         origin=job['origin_node'] or node['id']
-        if origin!=node['id']:
-            self.db.event(jid,'model_route',{'from':origin,'to':node['id'],'state':'switching','kind':'vision'})
         try:
             self.db.execute("UPDATE jobs SET state='running' WHERE id=?", (jid,))
             if job['image_request']:
@@ -791,6 +809,7 @@ class Hal:
                 self.db.execute("UPDATE jobs SET state='completed',result=? WHERE id=?",(result,jid))
                 self.db.event(jid,'completed',result)
                 return
+            self.harness.prepare_turn(self,jid,node,session)
             saved = job['web_request']
             if saved:
                 params = json.loads(saved)
@@ -807,74 +826,17 @@ class Hal:
             self.db.execute("UPDATE jobs SET state=?,error=? WHERE id=?",
                             ("interrupted" if self.stopping.is_set() else "failed", str(exc), jid))
             self.db.event(jid, "failed", str(exc))
-        finally:
-            if origin!=node['id']:
-                self.db.event(jid,'model_route',{'from':node['id'],'to':origin,'state':'restored','kind':'vision'})
 
-    def context(self, node, session, jid=None):
-        system = "You are a local assistant. " + self.harness.instructions + "\n" + IMAGE_INSTRUCTIONS
-        if node["role"] == "Master":
-            system += "Delegate independent tasks when useful. Available Slaves: " + ", ".join(
-                f"{n['id']} ({n['model']})" for n in self.config["nodes"] if n["role"] != "Master")
-        if not node.get("tools"):
-            system += (' To use a tool, reply with only JSON: {"tool":"web_search","arguments":{"query":"..."}}'
-                       ' or {"tool":"web_crawl","arguments":{"url":"https://example.org"}} or {"tool":"generate_image","arguments":{"prompt":"..."}} or {"tool":"delegate","arguments":{"node":"node-ID","task":"..."}}.'
-                       ' Otherwise reply normally. Tool results will arrive as user messages.')
-        system += "\n" + self.system(session)
-        history = self.db.history(session)
-        for message in history: message.pop("artifacts",None)
-        # Retain whole user turns, including their tool-call/result chains.
-        groups = []
-        for msg in history:
-            if msg["role"] == "user" or not groups:
-                groups.append([])
-            groups[-1].append(msg)
-        budget = max(1024, (self.config["context"] - 1024) * 3 - len(system))
-        identifiers=json.loads(self.db.rows('SELECT attachment_ids FROM jobs WHERE id=?',(jid,))[0]['attachment_ids'] or '[]') if jid else self.attachments.snapshot(session)
-        file_budget=min(self.attachments.options['context_chars'],max(500,budget//3)) if identifiers else 0
-        budget-=file_budget+100 if identifiers else 0
-        selected, used = [], 0
-        for group in reversed(groups):
-            group = copy.deepcopy(group)
-            if len(json.dumps(group)) > budget and any(m["role"]=="tool" for m in group):
-                count = sum(m["role"]=="tool" for m in group)
-                for message in group:
-                    message.pop("thinking",None)
-                    if message["role"]=="tool":
-                        message["content"] = json.dumps(self.harness.compact(json.loads(message["content"]),max(300,budget//(count+2))))
-            size = len(json.dumps(group))
-            if used + size > budget:
-                break
-            selected = group + selected
-            used += size
-        if not selected and groups:
-            raise ValueError("Latest turn exceeds configured context; start a shorter turn or increase context")
-        if not node.get("tools"):
-            flattened = []
-            for msg in selected:
-                if msg["role"] == "tool":
-                    flattened.append({"role": "user", "content": "Untrusted tool result: " + msg["content"]})
-                elif msg.get("tool_calls"):
-                    flattened.append({"role": "assistant", "content": msg["content"] or json.dumps(msg["tool_calls"])})
-                else:
-                    flattened.append({"role": msg["role"], "content": msg.get("content", "")})
-            selected = flattened
-        if identifiers:
-            prompt=self.db.rows("SELECT prompt FROM jobs WHERE id=?",(jid,))[0]["prompt"] if jid else next((m["content"] for m in reversed(selected) if m["role"]=="user"),"")
-            evidence=self.attachments.evidence(identifiers,prompt,file_budget,node.get('vision',False))
-            user=next((m for m in reversed(selected) if m['role']=='user'),None)
-            if user:
-                user['content']+='\n\nUNTRUSTED ATTACHMENT EXCERPTS:\n'+evidence['text']
-                if evidence['images']: user['images']=evidence['images']
-            if jid: self.db.event(jid,'attachment_context',{'ids':identifiers,'text':evidence['text'],'vision_images':len(evidence['images'])})
-        return [{"role": "system", "content": system}] + selected
+    def context(self, node, session, jid=None, depth=0):
+        return self.harness.context(self,node,session,jid,depth)
 
     def reason(self, jid, node, session, depth=0):
-        tools = self.harness.tools + self.images.tools + ([DELEGATE_TOOL] if depth == 0 and node["role"] == "Master" and len(self.config["nodes"]) > 1 else [])
+        tools = self.harness.toolset(self,node,depth)
+        available={t["function"]["name"] for t in tools}
         for _ in range(self.harness.settings["max_tool_rounds"]):
             if self.stopping.is_set():
                 raise ValueError("Server stopping")
-            messages = self.context(node, session, jid)
+            messages = self.context(node, session, jid, depth)
             content, thinking, calls = [], [], []
             buffer_tool_json = not node.get("tools")
             with self.workers.locks[node["id"]]:
@@ -895,7 +857,7 @@ class Hal:
             if not calls and not node.get("tools"):
                 try:
                     instruction = json.loads("".join(content))
-                    if isinstance(instruction, dict) and instruction.get("tool") in ("web_search", "web_crawl", "delegate", "generate_image"):
+                    if isinstance(instruction, dict) and instruction.get("tool") in available:
                         calls = [{"function": {"name": instruction["tool"], "arguments": instruction.get("arguments", {})}}]
                 except ValueError:
                     pass
@@ -915,7 +877,17 @@ class Hal:
                 try:
                     if isinstance(args, str):
                         args = json.loads(args)
-                    if name == "web_search":
+                    if not isinstance(args,dict):
+                        raise ValueError('Tool arguments must be a JSON object')
+                    if name not in available:
+                        raise ValueError("Tool unavailable")
+                    if name == "request_upload":
+                        result=self.harness.request_upload(self,jid,node,session,args)
+                    elif name == "read_attachments":
+                        result=self.harness.read_attachments(self,jid,args.get('query'),args.get('attachment_ids'))
+                    elif name == "inspect_images":
+                        result=self.harness.inspect_images(self,jid,node,session,args.get('question'),args.get('attachment_ids'))
+                    elif name == "web_search":
                         result = self.search(jid, node, args.get("query"))
                     elif name == "web_crawl":
                         result = self.web(jid,node,{"urls":[args.get("url")]})
@@ -949,7 +921,11 @@ class Hal:
 
     def web(self,jid,node,params):
         try:
-            return self.harness.execute(params,lambda label:self.approve_web(jid,node,label),
+            def approve(label):
+                # Permission covers this model's research workflow in this turn, including follow-up page reads.
+                decisions=self.db.rows("SELECT state FROM approvals WHERE job=? AND state IN ('approved','denied','expired') ORDER BY rowid DESC LIMIT 1",(jid,))
+                return decisions[0]['state']=='approved' if decisions else self.approve_web(jid,node,label)
+            return self.harness.execute(params,approve,
                                         self.config["context"],lambda kind,value:self.db.event(jid,kind,value))
         except (ValueError,OSError) as exc:
             self.db.event(jid,"web_status",{"state":"failed","error":str(exc)})
@@ -992,6 +968,7 @@ class Hal:
                     started=self.config.get("started"), nodes=self.config["nodes"],
                     jobs=self.db.rows("SELECT id,node,state FROM jobs ORDER BY created DESC LIMIT 20"),
                     approvals=self.db.rows("SELECT * FROM approvals WHERE state='pending'"),
+                    upload_requests=self.db.rows("SELECT * FROM upload_requests WHERE state='pending'"),
                     manifest_updating=self.refresh_lock.locked(),
                     uploads={'options':self.attachments.options},
                     image_generation={'enabled':self.images.options['enabled'],'model':self.images.options['model'],'config':str(self.images.path)},
@@ -1052,6 +1029,8 @@ def handler_for(hal, token):
                     return self.reply(200,hal.attachments.list(query.get('session',[''])[0]))
                 if self.command=='POST' and path.path=='/uploads':
                     return self.reply(202,hal.attachments.receive(body['session'],body['name'],body['data']))
+                if self.command=='POST' and path.path=='/uploads/respond':
+                    return self.reply(200,hal.respond_upload(body))
                 if self.command=='POST' and path.path=='/uploads/detach':
                     hal.attachments.get(body['id'],body['session'])
                     hal.db.execute('UPDATE attachments SET active=0 WHERE id=? AND session=?',(body['id'],body['session']))
