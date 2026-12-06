@@ -1,13 +1,33 @@
 {
-  "font": {"family": "Courier New", "size": 14, "weight": "normal"},
-  "colors": {"background": "#101814", "foreground": "#bce8bc", "accent": "#efce91"},
-  "symbols": {"enabled": true, "unicode": true},
-  "window": {"title": "Teletype / HAL", "width": 1000, "height": 720},
+  "font": {
+    "family": "Courier New",
+    "size": 14,
+    "weight": "normal"
+  },
+  "colors": {
+    "background": "#101814",
+    "foreground": "#bce8bc",
+    "accent": "#efce91"
+  },
+  "symbols": {
+    "enabled": true,
+    "unicode": true
+  },
+  "window": {
+    "title": "Teletype / HAL",
+    "width": 1000,
+    "height": 720
+  },
   "prompt": "TTY> ",
   "banner": "T E L E T Y P E   /   H A L   M A I N F R A M E",
   "show_banner": true,
   "show_task_notifications": true,
   "history_messages": 30,
   "monitor_seconds": 1.0,
-  "config_check_seconds": 0.25
+  "config_check_seconds": 0.25,
+  "attachments": {
+    "drag_and_drop": true,
+    "preview_images": true,
+    "download_dir": null
+  }
 }

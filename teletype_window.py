@@ -1,6 +1,9 @@
-"""Optional Tk terminal window: JSON font and colors apply live on the UI thread."""
+"""Optional Tk terminal: file pickers, drag/drop, previews and live JSON appearance."""
+from collections import deque
+from pathlib import Path
 import queue
 import threading
+from urllib.parse import unquote,urlsplit
 
 
 def apply_style(root,output,entry,settings):
@@ -13,44 +16,79 @@ def apply_style(root,output,entry,settings):
                          insertbackground=colors['accent'])
 
 
+def dropped_files(root,data):
+    """TkDnD provides a Tcl list, not a shell command (including paths with braces)."""
+    paths=[]
+    for value in root.tk.splitlist(data):
+        if value.startswith('file://'):
+            parsed=urlsplit(value)
+            if parsed.netloc not in ('','localhost'): raise ValueError('Remote file URLs are unsupported')
+            value=unquote(parsed.path)
+            import os,re
+            if os.name=='nt' and re.match(r'^/[A-Za-z]:',value): value=value[1:]
+        paths.append(Path(value).expanduser())
+    return paths
+
+
 def run_window(client,session,config):
     import tkinter as tk
+    from tkinter import filedialog
     from tkinter.scrolledtext import ScrolledText
     from teletype import Terminal
     from teletype_config import printable
     try:
-        root=tk.Tk()
+        from tkinterdnd2 import TkinterDnD,DND_FILES
+        root_class=TkinterDnD.Tk
+    except ImportError:
+        root_class=tk.Tk;DND_FILES=None
+    try: root=root_class()
     except tk.TclError as exc:
-        raise ValueError("Cannot open a native terminal window; check the desktop display or run without --window") from exc
-    output=ScrolledText(root,wrap='word',state='disabled')
-    output.pack(fill='both',expand=True)
-    entry=tk.Entry(root)
-    entry.pack(fill='x')
-    events,lines=queue.Queue(),queue.Queue()
+        raise ValueError('Cannot open a native terminal window; check the desktop display or run without --window') from exc
+    toolbar=tk.Frame(root);toolbar.pack(fill='x')
+    output=ScrolledText(root,wrap='word',state='disabled');output.pack(fill='both',expand=True)
+    entry=tk.Entry(root);entry.pack(fill='x')
+    events,lines=queue.Queue(),queue.Queue();previews=deque(maxlen=16)
     class WindowTerminal(Terminal):
         def say(self,text='',end='\n'):
             events.put(('output',printable(text,self.config.snapshot())+end))
         def read_line(self):
-            self.say(self.config.snapshot()['prompt'],end='')
-            line=lines.get()
-            if line is None: raise EOFError
-            return line
+            while not self.closed.is_set():
+                self.say(self.config.snapshot()['prompt'],end='')
+                line=lines.get()
+                if line is None: raise EOFError
+                if isinstance(line,tuple) and line[0]=='upload':
+                    try: self.upload(line[1])
+                    except (ValueError,OSError) as exc: self.say('Upload error: '+str(exc))
+                    continue
+                return line
+            raise EOFError
         def config_event(self,event):
             super().config_event(event)
             if event['ok']: events.put(('style',event['config']))
+        def artifact(self,value):
+            local=super().artifact(value)
+            if local and self.config.snapshot()['attachments']['preview_images']:
+                events.put(('image',local))
+            return local
     terminal=WindowTerminal(client,session,config)
     apply_style(root,output,entry,config.snapshot())
+    def queue_files(paths):
+        if paths: lines.put(('upload',tuple(Path(path) for path in paths)))
+    tk.Button(toolbar,text='Upload files',command=lambda:queue_files(filedialog.askopenfilenames(parent=root))).pack(side='left')
+    tk.Button(toolbar,text='Upload directory',command=lambda:queue_files([folder] if (folder:=filedialog.askdirectory(parent=root)) else [])).pack(side='left')
+    tk.Label(toolbar,text='Drop files here' if DND_FILES else 'Install tkinterdnd2 for drag-and-drop; upload buttons are available').pack(side='left')
+    def drop(event):
+        if not config.snapshot()['attachments']['drag_and_drop']: return 'refuse_drop'
+        try: queue_files(dropped_files(root,event.data))
+        except ValueError as exc: terminal.say('Upload error: '+str(exc));return 'refuse_drop'
+        return 'copy'
+    if DND_FILES:
+        for widget in (root,output,entry):
+            widget.drop_target_register(DND_FILES);widget.dnd_bind('<<Drop>>',drop)
     def submit(_=None):
-        text=entry.get()
-        entry.delete(0,'end')
-        terminal.say(text)
-        lines.put(text)
-    entry.bind('<Return>',submit)
-    entry.focus_set()
-    def close():
-        terminal.closed.set()
-        lines.put(None)
-        root.destroy()
+        text=entry.get();entry.delete(0,'end');terminal.say(text);lines.put(text)
+    entry.bind('<Return>',submit);entry.focus_set()
+    def close(): terminal.closed.set();lines.put(None);root.destroy()
     root.protocol('WM_DELETE_WINDOW',close)
     def work():
         try: terminal.run()
@@ -61,14 +99,18 @@ def run_window(client,session,config):
         while not events.empty():
             kind,data=events.get_nowait()
             if kind=='style': apply_style(root,output,entry,data)
-            elif kind=='finished':
-                entry.configure(state='disabled')
+            elif kind=='finished': entry.configure(state='disabled')
+            elif kind=='image':
+                try:
+                    from PIL import Image,ImageTk
+                    with Image.open(data) as image:
+                        if image.width*image.height>1024**2: raise ValueError('Preview pixel limit exceeded')
+                        image.thumbnail((640,640));preview=ImageTk.PhotoImage(image.copy(),master=root)
+                    previews.append(preview)
+                    output.configure(state='normal');output.image_create('end',image=preview);output.insert('end','\n');output.see('end');output.configure(state='disabled')
+                except Exception as exc: terminal.say('Image saved; preview unavailable: '+str(exc))
             else:
-                output.configure(state='normal')
-                output.insert('end',data)
-                output.see('end')
-                output.configure(state='disabled')
+                output.configure(state='normal');output.insert('end',data);output.see('end');output.configure(state='disabled')
         if not terminal.closed.is_set(): root.after(50,pump)
-    root.after(50,pump)
-    root.mainloop()
+    root.after(50,pump);root.mainloop()
     return 0

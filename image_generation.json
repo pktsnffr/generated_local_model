@@ -1,0 +1,12 @@
+{
+  "enabled": false,
+  "model": "stabilityai/sd-turbo",
+  "device": "cpu",
+  "width": 512,
+  "height": 512,
+  "steps": 1,
+  "guidance_scale": 0.0,
+  "allow_downloads": false,
+  "timeout_seconds": 180,
+  "route_explicit_prompts": true
+}

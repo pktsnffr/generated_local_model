@@ -12,7 +12,10 @@ DEFAULT_PATH = Path(__file__).with_name('teletype.json')
 
 def validate(value):
     expected={'font','colors','symbols','window','prompt','banner','show_banner','show_task_notifications',
-              'history_messages','monitor_seconds','config_check_seconds'}
+              'history_messages','monitor_seconds','config_check_seconds','attachments'}
+    if isinstance(value,dict):
+        value=copy.deepcopy(value)
+        value.setdefault('attachments',{'drag_and_drop':True,'preview_images':True,'download_dir':None})
     if not isinstance(value,dict) or set(value)!=expected:
         raise ValueError('Missing or unknown Teletype options')
     for key,keys in [('font',{'family','size','weight'}),('colors',{'background','foreground','accent'}),
@@ -36,6 +39,13 @@ def validate(value):
     for key,low,high in [('monitor_seconds',.1,60),('config_check_seconds',.05,10)]:
         if type(value[key]) not in (int,float) or not low<=value[key]<=high:
             raise ValueError('Invalid polling interval: '+key)
+    attachment=value['attachments']
+    if not isinstance(attachment,dict) or set(attachment)!={'drag_and_drop','preview_images','download_dir'}:
+        raise ValueError('Invalid attachment UI options')
+    if type(attachment['drag_and_drop']) is not bool or type(attachment['preview_images']) is not bool:
+        raise ValueError('Attachment UI toggles must be booleans')
+    if attachment['download_dir'] is not None:
+        text('attachments.download_dir',attachment['download_dir'],4096)
     return copy.deepcopy(value)
 
 
