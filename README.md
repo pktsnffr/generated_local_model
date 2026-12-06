@@ -7,6 +7,11 @@ a satellite crawler, and temporarily route image creation to a local diffusion m
 ## Start
 
 Requires Python 3.10+ and [Ollama](https://ollama.com/download).
+`setup` and `start` check for Ollama and, when missing, show the official installer
+command and ask **yes/no** (default: no). On Windows, approval runs PowerShell with
+`irm https://ollama.com/install.ps1 | iex`; Linux/macOS use the official shell
+installer. Installation is checked again before startup continues. Demo mode skips
+this check; unattended starts require Ollama to be installed already.
 
 ```sh
 python3 -m pip install -r requirements.txt
@@ -104,6 +109,8 @@ python3 -m unittest discover -s tests -v
 
 The suite uses local services and model fixtures; physical GPUs, OCR weights and
 real diffusion inference require target-machine validation.
+See [startup test results](docs/test-evidence/ollama-startup-unittest.txt);
+installer consent and failures use subprocess fixtures, without installing software.
 
 <details>
 <summary>Earlier server and terminal captures (demo inference)</summary>
