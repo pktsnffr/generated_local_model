@@ -9,11 +9,13 @@ import sys
 from urllib import parse, request
 
 MAX_BODY = 2 * 1024 * 1024
+VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 
 
 def public_url(url):
     parsed = parse.urlsplit(url)
-    if parsed.hostname and parsed.hostname.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
+    if (parsed.hostname and (parsed.hostname == "duckduckgo.com" or parsed.hostname.endswith(".duckduckgo.com"))
+            and parsed.path.startswith("/l/")):
         url = parse.parse_qs(parsed.query).get("uddg", [url])[0]
     if url.startswith("//"):
         url = "https:" + url
@@ -32,7 +34,8 @@ class SearchHTML(HTMLParser):
         attrs = dict(attrs)
         classes = attrs.get("class", "").split()
         if self.active:
-            self.depth += 1
+            if tag not in VOID_TAGS:
+                self.depth += 1
         elif "result__a" in classes:
             self.active, self.parts, self.url, self.depth = "title", [], attrs.get("href", ""), 1
         elif "result__snippet" in classes:
@@ -43,6 +46,8 @@ class SearchHTML(HTMLParser):
             self.parts.append(text)
 
     def handle_endtag(self, tag):
+        if tag in VOID_TAGS:
+            return
         if not self.active:
             return
         self.depth -= 1
@@ -58,7 +63,7 @@ class SearchHTML(HTMLParser):
         self.active = None
 
 
-def search(query, opener=None):
+def search(query, opener=None, deadline=None):
     if not isinstance(query, str) or not 1 <= len(query.strip()) <= 500:
         raise ValueError("Search query must be 1–500 characters")
     # Optional self-hosted SearXNG, configured only on the satellite by its admin.
@@ -73,10 +78,27 @@ def search(query, opener=None):
     # Ignore inherited proxy variables: this host makes the provider connection.
     opener = opener or request.build_opener(request.ProxyHandler({}))
     req = request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "text/html,application/json"})
-    with opener.open(req, timeout=20) as response:
+    remaining = 20 if deadline is None else min(20, deadline - time.monotonic())
+    if remaining <= 0:
+        raise ValueError("Crawl deadline reached before search")
+    with opener.open(req, timeout=remaining) as response:
         if response.status != 200:
             raise ValueError("Search provider refused the request")
-        data = response.read(MAX_BODY + 1)
+        if deadline is None:
+            data = response.read(MAX_BODY + 1)
+        else:
+            # A slowly streamed search body must not bypass the crawl's deadline.
+            chunks, size = [], 0
+            read_chunk = getattr(response, 'read1', response.read)
+            while size <= MAX_BODY:
+                if time.monotonic() >= deadline:
+                    raise ValueError("Crawl deadline reached during search")
+                chunk = read_chunk(min(65536, MAX_BODY + 1 - size))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+            data = b''.join(chunks)
     if len(data) > MAX_BODY:
         raise ValueError("Search response exceeds 2 MiB")
     if endpoint:
@@ -99,6 +121,7 @@ import http.client
 import ipaddress
 from pathlib import Path
 import queue
+import re
 import secrets
 import signal
 import socket
@@ -161,8 +184,16 @@ def public_address(url):
     return parsed, ips[0], port
 
 
-def download(url, deadline, limit=MAX_BODY):
-    parsed, ip, port = public_address(url)
+def download(url, deadline, limit=MAX_BODY, resolved=None, content_types=None):
+    if resolved is None:
+        parsed, ip, port = public_address(url)
+    else:
+        verified, ip, port = resolved
+        parsed = parse.urlsplit(url)
+        # Reuse one verified answer only for this page and its same-origin robots
+        # request. Every new page/redirect is resolved and checked again.
+        if (parsed.scheme, parsed.hostname, parsed.port) != (verified.scheme, verified.hostname, verified.port):
+            raise ValueError("Resolved address does not match request origin")
     timeout = min(10, deadline - time.monotonic())
     if timeout <= 0:
         raise ValueError("Crawl deadline reached")
@@ -174,8 +205,11 @@ def download(url, deadline, limit=MAX_BODY):
         conn.request("GET", parse.urlunsplit(("", "", parsed.path or "/", parsed.query, "")),
                      headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity", "Accept": "text/html,text/plain"})
         response = conn.getresponse()
-        if response.status in (301, 302, 303, 307, 308):
-            return response.status, {k.lower():v for k,v in response.getheaders()}, b"", False
+        headers = {k.lower():v for k,v in response.getheaders()}
+        if response.status != 200 or (content_types is not None
+                and headers.get('content-type', '').split(';')[0].lower() not in content_types):
+            # Neither errors/redirects nor unsupported binary bodies are used.
+            return response.status, headers, b"", False
         chunks, size, truncated = [], 0, False
         while size <= limit:
             remaining = deadline - time.monotonic()
@@ -190,7 +224,7 @@ def download(url, deadline, limit=MAX_BODY):
             size += len(chunk)
         data = b"".join(chunks)
         truncated = len(data) > limit
-        return response.status, {k.lower(): v for k, v in response.getheaders()}, data[:limit], truncated
+        return response.status, headers, data[:limit], truncated
     finally:
         conn.close()
 
@@ -200,57 +234,116 @@ class Document(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.url, self.parts, self.title, self.links = url, [], [], []
         self.hidden, self.in_title = 0, False
+        self.preformatted = 0
+        self.seen_links = set()
 
     def handle_starttag(self, tag, attrs):
         if tag in ("script", "style", "noscript", "template"):
             self.hidden += 1
         if tag == "title":
             self.in_title = True
+        if not self.hidden and tag in {'p','div','section','article','main','h1','h2','h3','h4','h5','h6','li','pre','blockquote','tr','br','hr'}:
+            self.parts.append('\n')
+        if not self.hidden and tag in {'td','th'}:
+            self.parts.append('\t')
+        if tag == 'pre':
+            self.preformatted += 1
         if tag == "a" and not self.hidden:
             href = dict(attrs).get("href", "")
             url = public_url(parse.urljoin(self.url, href))
-            if url and url not in self.links and len(self.links) < 50:
-                self.links.append(url.split("#")[0])
+            if url:
+                url = parse.urldefrag(url)[0]
+            if url and url not in self.seen_links and len(self.links) < 50:
+                self.seen_links.add(url)
+                self.links.append(url)
 
     def handle_endtag(self, tag):
         if tag in ("script", "style", "noscript", "template"):
             self.hidden = max(0, self.hidden - 1)
         if tag == "title":
             self.in_title = False
+        if tag == 'pre':
+            self.preformatted = max(0, self.preformatted - 1)
+        if not self.hidden and tag in {'p','div','section','article','main','h1','h2','h3','h4','h5','h6','li','pre','blockquote','tr'}:
+            self.parts.append('\n')
 
     def handle_data(self, data):
         if self.in_title:
             self.title.append(data)
         elif not self.hidden:
-            self.parts.append(data)
+            self.parts.append(data if self.preformatted else re.sub(r'\s+', ' ', data))
+
+    def text(self):
+        # Keep code indentation and paragraph boundaries for documentation tasks.
+        return ''.join(self.parts).strip('\r\n')
+
+
+class RobotsCache:
+    """Bounded, expiring robots rules with one fetch per origin during contention."""
+    def __init__(self, ttl=300, max_entries=128, clock=None):
+        self.ttl, self.max_entries = ttl, max_entries
+        self.clock = clock or time.monotonic
+        self.entries, self.pending = OrderedDict(), {}
+        self.lock = threading.Lock()
+
+    def get(self, origin, load, deadline):
+        while True:
+            with self.lock:
+                previous = self.entries.get(origin)
+                if previous is not None and previous[0] > self.clock():
+                    self.entries.move_to_end(origin)
+                    return previous[1]
+                self.entries.pop(origin, None)
+                event = self.pending.get(origin)
+                owner = event is None
+                if owner:
+                    event = self.pending[origin] = threading.Event()
+            if owner:
+                try:
+                    value = load()
+                    with self.lock:
+                        self.entries[origin] = (self.clock() + self.ttl, value)
+                        while len(self.entries) > self.max_entries:
+                            self.entries.popitem(last=False)
+                    return value
+                finally:
+                    with self.lock:
+                        self.pending.pop(origin, None)
+                        event.set()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError('Crawl deadline reached waiting for robots.txt')
+            event.wait(min(.1, remaining))
 
 
 class Crawler:
-    def __init__(self):
-        self.robots = {}
+    def __init__(self, robots=None):
+        self.robots = robots or RobotsCache()
 
-    def allowed(self, url, deadline):
+    def allowed(self, url, deadline, resolved=None):
         parsed = parse.urlsplit(url)
         origin = parse.urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
-        if origin not in self.robots:
-            status, _, body, truncated = download(origin + "/robots.txt", deadline, 128000)
+        def load():
+            status, _, body, truncated = download(origin + "/robots.txt", deadline, 128000, resolved=resolved)
             if status == 404:
-                self.robots[origin] = None
+                return None
             elif status == 200 and not truncated:
                 rules = robotparser.RobotFileParser()
                 rules.parse(body.decode("utf-8", errors="replace").splitlines())
-                self.robots[origin] = rules
+                return rules
             else:
                 raise ValueError(f"Cannot verify robots.txt (HTTP {status})")
-        return self.robots[origin] is None or self.robots[origin].can_fetch(USER_AGENT, url)
+        rules = self.robots.get(origin, load, deadline)
+        return rules is None or rules.can_fetch(USER_AGENT, url)
 
     def page(self, url, source_id, max_chars, deadline):
         original = url
         for _ in range(6):
-            public_address(url)
-            if not self.allowed(url, deadline):
+            resolved = public_address(url)
+            if not self.allowed(url, deadline, resolved=resolved):
                 raise ValueError("Disallowed by robots.txt")
-            status, headers, body, truncated = download(url, deadline)
+            status, headers, body, truncated = download(url, deadline, resolved=resolved,
+                content_types={'text/html','application/xhtml+xml','text/plain'})
             if status in (301, 302, 303, 307, 308):
                 if not headers.get("location"):
                     raise ValueError("Redirect is missing a Location header")
@@ -267,8 +360,8 @@ class Crawler:
                 title, links = url, []
             else:
                 doc.feed(text)
-                title, text, links = " ".join(doc.title), " ".join(doc.parts), doc.links
-            text = " ".join(text.split())
+                title, text, links = " ".join(doc.title), doc.text(), doc.links
+            text = text.strip('\r\n')
             return dict(source_id=source_id, url=original, final_url=url, title=title[:300] or url,
                         text=text[:max_chars], links=links, fetched_at=timestamp(), status=status,
                         content_type=content_type, truncated=truncated or len(text) > max_chars)
@@ -289,7 +382,7 @@ class Crawler:
             if type(value) is not int or not low <= value <= high:
                 raise ValueError("Invalid crawl limits")
         deadline = time.monotonic() + 45
-        results = search(query)["results"] if query else []
+        results = search(query, deadline=deadline)["results"] if query else []
         pending = [(u, 0) for u in urls + [r["url"] for r in results]]
         seen, sources, errors = set(), [], []
         attempts = 0
@@ -307,6 +400,8 @@ class Crawler:
                     pending.extend((link,level+1) for link in item["links"] if parse.urlsplit(link).netloc == origin)
             except (OSError, ValueError, http.client.HTTPException) as exc:
                 errors.append({"url":url,"error":str(exc)[:500]})
+        if pending and time.monotonic() >= deadline:
+            errors.append({'url':pending[0][0], 'error':'Crawl deadline reached before remaining pages were fetched'})
         return dict(query=query, egress="satellite", sources=sources, search_results=results,
                     errors=errors, fetched_at=timestamp(), untrusted_source_data=True)
 
@@ -319,6 +414,7 @@ class RPC:
     def __init__(self, keys, crawler_factory=Crawler):
         self.keys, self.crawler_factory = keys, crawler_factory
         self.cache, self.lock = OrderedDict(), threading.Lock()
+        self.robots = RobotsCache()
 
     def validate(self, message):
         if not isinstance(message, dict) or set(message) != {"version","request_id","token","operation","params"}:
@@ -344,7 +440,10 @@ class RPC:
                     if previous[0] != fingerprint:
                         raise ValueError("Request ID reused with different parameters")
                     return previous[1]
-            response = envelope(request_id, self.crawler_factory().crawl(message["params"]))
+            crawler = self.crawler_factory()
+            if isinstance(crawler, Crawler):
+                crawler.robots = self.robots
+            response = envelope(request_id, crawler.crawl(message["params"]))
             with self.lock:
                 self.cache[request_id] = (fingerprint,response)
                 while len(self.cache) > 64:

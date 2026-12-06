@@ -1,0 +1,131 @@
+# Workflow and optimization review
+
+This pass starts from merged PR #6, commit
+`b98473fced134dad36c88a64df5ebe6792d84987`. The two approved larger changes are a
+unified file-artifact workflow and consolidated editable server settings.
+
+## Data flow
+
+```mermaid
+flowchart TD
+    T["Teletype prompt and files"] --> H["Harness: snapshot and context"]
+    H --> M["Selected chat model"]
+    M --> R{"Needed context or output"}
+    R --> P["Document readers / vision observations"]
+    R --> W["Satellite crawler over ZeroMQ"]
+    R --> F["Structured file / image renderer"]
+    P --> H
+    W --> H
+    F --> A["Private artifact registry"]
+    A --> T
+```
+
+Conversation, job, upload, permission and artifact references remain on halServer.
+Models can request local evidence, web pages or output files without requiring users
+to copy tool results. Inference locks serialize model use; bounded job overlap lets
+other conversations proceed while a turn waits for a human or external task.
+
+## Fewer runtime files
+
+Checked-in root Python/configuration files drop from **16 to 14**. Tests and review
+evidence are additional development files and are not counted as runtime reduction.
+
+| Previous organization | Current organization |
+| --- | --- |
+| `teletype.py` + `teletype_window.py` | One frontend, with Tk imported only for the native window |
+| `model_routing.py` + `image_backend.py` | One module also runs the isolated image subprocess |
+| `harness.json`, `upload_settings.json`, `image_generation.json` | `server.json` with named sections |
+| PNG-only artifact delivery | `artifacts.py` serves files and existing PNGs through one registry |
+| Repeated validation/writing logic | `server_config.py` validates and atomically writes server settings |
+
+Satellite remains a standalone deployable file. Optional dependency lists remain
+separate so document or diffusion packages need not be installed for basic chat.
+Teletype appearance stays client-local; generated hardware allocation stays in
+`STATE/config.json` rather than mixing machine probes with editable settings.
+
+## Measured overhead
+
+The [recorded benchmark](test-evidence/optimization-benchmarks.json) runs old/new
+code in separate Python processes. Its input is synthetic and local: no inference,
+real DNS or public web fetches. Times vary by machine and filesystem.
+
+| Probe | Before | After |
+| --- | ---: | ---: |
+| SQLite token-event transactions, 1,000 six-character chunks | 1,000 | 25 |
+| Same logging probe | 2,244.050 ms | 58.068 ms |
+| Messages loaded for context from a 4,005-message transcript | 4,005 | 5 |
+| Same history probe | 18.734 ms | 0.341 ms |
+| SQL reads building context with 32 documents | 67 | 5 |
+| Attachment text characters read in that probe | 18,816,000 | 6,272,000 |
+| Same attachment probe | 75.696 ms | 37.365 ms |
+| Formatting 100,000 terminal chunks | 1,315.616 ms | 113.845 ms |
+| HTTP / robots / DNS operations for three same-origin crawls | 6 / 3 / 9 | 4 / 1 / 3 |
+
+Repeat from the repository, with the pinned baseline available in git:
+
+```sh
+python3 tests/benchmark_runtime.py --baseline-ref b98473fced134dad36c88a64df5ebe6792d84987
+```
+
+First-token events remain immediate; subsequent fast chunks are coalesced and
+flushed before tools, completion or failure. Context queries read complete recent
+turns, while full history remains available for replay. Metadata polling no longer
+reads document bodies. Repeated tool rounds can reuse bounded evidence caches.
+
+The client shares status snapshots, caches credentials while checking file identity
+for restarts, batches output, and drains queued events without redundant state
+requests. Native rendering yields between bounded frames and preserves scroll
+position. The composer supports multiline code/document instructions.
+
+Crawler robots rules use a five-minute, 128-origin cache with one in-flight fetch
+per origin. Each new page and redirect is still checked for a public address.
+Documentation text keeps code indentation, paragraphs and table boundaries.
+Several documentation URLs can be fetched in one bounded model tool call, and
+source IDs are unique across retained jobs/rounds.
+
+## Use cases
+
+| Use case | Improvement | Practical boundary |
+| --- | --- | --- |
+| Code review/generation | Source/build-file ingestion, multiline composition, downloadable source files | Generated code is not executed/tested automatically |
+| Documents | Snapshot/readiness flow, bounded repeated retrieval, styled DOCX creation | Docling supplies text/OCR; embedded diagrams are not automatically passed to vision |
+| Spreadsheet processing | openpyxl-first XLSX avoids loading document models; removes empty column padding | Cached values/formula text only; bounds and truncation are reported |
+| Spreadsheet generation | Structured literal-value XLSX/CSV files and verified downloads | No spreadsheet formula engine |
+| Image understanding | Vision observations return to selected chat model; exact repeated questions reuse observations | Four images per inspection call; no trained-model accuracy claim |
+| Image generation | Fewer modules, isolated worker and shared artifact registry | Pipeline still loads per job and unloads to release GPU memory |
+| Web research | Robots/DNS reuse, batched page reads, useful source formatting and unique citations | No JavaScript rendering, authenticated sites, PDFs or parallel page fetching |
+
+## Settings migration and checking
+
+On first use without `STATE/server.json`, the loader merges repository defaults with
+legacy `STATE/harness.json`, `upload_settings.json`, and `image_generation.json`.
+It validates the entire result, then publishes it atomically with private permissions.
+Original files remain unchanged. An existing `server.json` is authoritative.
+Unknown fields, duplicates, nonfinite numbers and invalid values are reported with
+their section/field. Bad legacy files do not produce a partial migration.
+
+```sh
+python3 halServer.py config-check
+python3 halServer.py config-format
+python3 halServer.py config-check --config-file /path/to/server.json
+```
+
+Formatting validates before replacing a file and uses canonical two-space JSON.
+Server edits take effect after restart. Client appearance still validates/reloads
+on observed edits; invalid changes retain the last valid settings.
+
+## Verification and remaining design choices
+
+See [complete test output](test-evidence/optimization-unittest.txt). Tests exercise
+real CLI subprocesses, authenticated HTTP uploads/downloads, local HTTP pages,
+CURVE ZeroMQ, Word parsing, Excel round trips, reconnect caches, concurrent human
+waits, bounded context, and model/image lifecycle fixtures. No new dependencies
+were added. Native dialogs, real OCR/vision/diffusion weights, GPU memory behavior
+and public search need target-machine validation.
+
+Warm document/image workers could reduce repeated import/model-load costs, but
+would change memory residence, GPU scheduling and timeout recovery. They remain
+isolated until measured on the target hardware and a lifecycle design is approved.
+Likewise, document-diagram extraction, a deterministic spreadsheet calculation tool,
+sandboxed code execution and a fully asynchronous job scheduler are separate
+architectural additions. The current changes do not introduce those systems.

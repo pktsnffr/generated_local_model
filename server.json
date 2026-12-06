@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "harness": {
+    "enabled": true,
+    "web_permission": "ask",
+    "max_tool_rounds": 8,
+    "max_parallel_jobs_per_model": 4,
+    "upload_timeout_seconds": 900,
+    "max_pages": 3,
+    "max_chars_per_page": 6000,
+    "context_chars": 4000,
+    "satellite": {
+      "endpoint": "tcp://satellite:5557",
+      "port": 5557,
+      "ssh_target": "gnat@satellite",
+      "auto_provision": true,
+      "install_dependencies": true,
+      "timeout_seconds": 60
+    }
+  },
+  "uploads": {
+    "max_file_bytes": 16777216,
+    "max_batch_files": 32,
+    "max_batch_bytes": 67108864,
+    "max_text_chars": 200000,
+    "context_chars": 4000,
+    "max_image_side": 1536,
+    "max_image_pixels": 25000000,
+    "conversion_timeout_seconds": 120,
+    "spreadsheet_parser": "openpyxl",
+    "docling_ocr": true,
+    "allow_model_downloads": false,
+    "docling_artifacts_path": null
+  },
+  "images": {
+    "enabled": false,
+    "model": "stabilityai/sd-turbo",
+    "device": "cpu",
+    "width": 512,
+    "height": 512,
+    "steps": 1,
+    "guidance_scale": 0.0,
+    "allow_downloads": false,
+    "timeout_seconds": 180,
+    "route_explicit_prompts": true
+  }
+}

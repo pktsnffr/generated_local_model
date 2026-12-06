@@ -20,7 +20,7 @@ the evidence in a summary with source URLs. Source navigation links survive
 context shaping where space permits. Self-contained tasks can stay local.
 
 All web reads still go through the ZeroMQ satellite crawler. `web_permission` in
-`STATE/harness.json` controls access:
+the `harness` section of `STATE/server.json` controls access:
 
 | Policy | Behavior |
 | --- | --- |
@@ -102,6 +102,16 @@ Image-creation requests that use attachments or require an upload are interprete
 by the chat model first. It can then call the configured image-generation backend
 with an informed prompt and return to chat. The current generation backend is
 text-to-image; attaching an image does not enable pixel-preserving image editing.
+
+For code, document and spreadsheet output, the model can use `create_artifact` to
+save a downloadable file from structured content. Input data, reasoning and file
+creation stay within the same job. See [artifact formats](attachments-and-images.md#generate-downloadable-files).
+There is no source-code execution or spreadsheet calculation service.
+
+`harness.max_parallel_jobs_per_model` permits up to four overlapping jobs by
+default, so one conversation awaiting an upload/permission need not block another.
+The per-model lock still serializes inference. Once all configured job slots are
+waiting, later jobs remain queued. This is bounded overlap, not a new scheduler.
 
 ## Implementation and validation
 

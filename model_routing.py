@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-from crawler_transport import private_json
+from server_config import section, write_json as private_json
 
 IMAGE_TOOL={'type':'function','function':{'name':'generate_image','description':
     'Generate a new image using the configured local image model, then return to this chat model. Never claim success without the returned artifact.',
@@ -39,20 +39,8 @@ def route_vision(original,nodes,needs_image):
 class ImageManager:
     def __init__(self,state_dir,workers,stop):
         self.root=Path(state_dir)/'generated';self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
-        path=Path(state_dir)/'image_generation.json'
-        template=json.loads(Path(__file__).with_name('image_generation.json').read_text())
-        if not path.exists(): private_json(path,template)
-        options=json.loads(path.read_text())
-        if not isinstance(options,dict) or set(options)!=set(template): raise ValueError('Invalid image generation options')
-        for key in ('enabled','allow_downloads','route_explicit_prompts'):
-            if type(options[key]) is not bool: raise ValueError('Invalid image generation option: '+key)
-        if not isinstance(options['model'],str) or not 1<=len(options['model'])<=300: raise ValueError('Invalid image model')
-        if not isinstance(options['device'],str) or not re.fullmatch(r'cpu|mps|cuda:[0-9]+',options['device']):
-            raise ValueError('Image device must be cpu, mps, or cuda:N')
-        for key,low,high in [('width',128,1024),('height',128,1024),('steps',1,100),('timeout_seconds',1,1800)]:
-            if type(options[key]) is not int or not low<=options[key]<=high: raise ValueError('Invalid image option: '+key)
-        if options['width']%8 or options['height']%8: raise ValueError('Image dimensions must be multiples of eight')
-        if type(options['guidance_scale']) not in (int,float) or not 0<=options['guidance_scale']<=30: raise ValueError('Invalid guidance scale')
+        path=Path(state_dir)/'server.json'
+        options=section(state_dir,'images')
         self.options,self.path,self.workers,self.stop=options,path,workers,stop
         self.lock=threading.Lock()
 
@@ -70,7 +58,7 @@ class ImageManager:
         request_file=folder/'request.json';response_file=folder/'response.json'
         private_json(request_file,request)
         with (folder/'worker.log').open('w') as log:
-            process=subprocess.Popen([sys.executable,str(Path(__file__).with_name('image_backend.py')),
+            process=subprocess.Popen([sys.executable,str(Path(__file__).resolve()),
                                       '--request',str(request_file),'--response',str(response_file)],
                                      stdin=subprocess.DEVNULL,stdout=log,stderr=log,env=env)
             deadline=time.monotonic()+self.options['timeout_seconds']
@@ -91,7 +79,7 @@ class ImageManager:
     def generate(self,value,origin,emit):
         value=self.validate_request(value)
         if not self.options['enabled']:
-            raise ValueError('Image generation is disabled. Install requirements-images.txt and enable STATE/image_generation.json')
+            raise ValueError('Image generation is disabled. Install requirements-images.txt and enable images.enabled in STATE/server.json')
         identifier=uuid.uuid4().hex;folder=self.root/identifier;folder.mkdir(mode=0o700)
         options=copy.deepcopy(self.options);env=os.environ.copy();affected=[]
         device=options['device']
@@ -126,6 +114,7 @@ class ImageManager:
                 artifact={'id':identifier,'name':'generated-'+identifier+'.png','url':'/artifacts/'+identifier,
                           'model':options['model'],'seed':request['seed'],'width':width,'height':height}
                 private_json(folder/'artifact.json',artifact)
+                if hasattr(self,'artifacts'): artifact=self.artifacts.register_image(artifact)
                 emit('artifact',artifact)
             except Exception as exc:
                 failure=exc
@@ -146,3 +135,41 @@ class ImageManager:
         path=self.root/identifier/'image.png'
         if not (path.parent/'artifact.json').is_file() or not path.is_file(): raise ValueError('Unknown artifact')
         return path
+
+
+# This module is also the isolated image worker. Heavy model libraries stay lazy,
+# and terminating the worker releases GPU allocations before chat models reload.
+def generate(request):
+    try:
+        import torch
+        from diffusers import AutoPipelineForText2Image
+    except ImportError as exc:
+        raise ValueError('Install requirements-images.txt in the server Python environment') from exc
+    options=request['options'];device=options['device']
+    dtype=torch.float32 if device=='cpu' else torch.float16
+    pipeline=AutoPipelineForText2Image.from_pretrained(options['model'],torch_dtype=dtype,
+                 use_safetensors=True,local_files_only=not options['allow_downloads'])
+    pipeline.to(device)
+    generator=torch.Generator(device='cpu').manual_seed(request['seed'])
+    with torch.inference_mode():
+        result=pipeline(prompt=request['prompt'],width=options['width'],height=options['height'],
+                        num_inference_steps=options['steps'],guidance_scale=options['guidance_scale'],generator=generator)
+    if any(getattr(result,'nsfw_content_detected',None) or []):
+        raise ValueError('The image pipeline declined this output')
+    output=Path(request['output']);result.images[0].save(output,format='PNG');os.chmod(output,0o600)
+    return {'model':options['model'],'seed':request['seed'],'width':options['width'],'height':options['height']}
+
+
+
+def main():
+    import argparse
+    parser=argparse.ArgumentParser(description='Isolated local image generation worker')
+    parser.add_argument('--request',type=Path,required=True)
+    parser.add_argument('--response',type=Path,required=True)
+    args=parser.parse_args()
+    try: response=generate(json.loads(args.request.read_text()))
+    except Exception as exc: response={'error':str(exc)[:1500]}
+    private_json(args.response,response)
+
+
+if __name__=='__main__': main()

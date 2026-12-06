@@ -1,116 +1,109 @@
 # halServer + Teletype
 
-Run local models behind a persistent server. Close and reopen Teletype without
-losing chat or background jobs. Attach documents, analyze images, browse through
-a satellite crawler, and temporarily route image creation to a local diffusion model.
+Run local models behind a persistent server. Reopen Teletype without losing
+conversations, uploads, generated files or background tasks.
 
 ## Start
 
 Requires Python 3.10+ and [Ollama](https://ollama.com/download).
-`setup` and `start` check for Ollama and, when missing, show the official installer
-command and ask **yes/no** (default: no). On Windows, approval runs PowerShell with
-`irm https://ollama.com/install.ps1 | iex`; Linux/macOS use the official shell
-installer. Installation is checked again before startup continues. Demo mode skips
-this check; unattended starts require Ollama to be installed already.
 
 ```sh
 python3 -m pip install -r requirements.txt
-python3 halServer.py setup       # Detect hardware, choose models, start the server
-python3 teletype.py              # Or --window / --new-window for the native Tk UI
+python3 halServer.py setup
+python3 teletype.py                 # --window / --new-window for the native UI
 ```
 
-First setup downloads and benchmarks the selected chat models; wait for `READY`
-in `~/.local/state/halServer/server.log`. Later terminal connections reuse them.
-Use `halServer.py status`, `stop`, or `start` to manage the service.
+Setup detects hardware, selects models, and starts the service. If Ollama is
+missing, setup/start offers its official installer with a yes/no prompt (default
+no). Windows uses `irm https://ollama.com/install.ps1 | iex` after approval.
+Unattended starts require Ollama already installed; demo mode skips installation.
 
-## Work in Teletype
+Wait for `READY` in `STATE/server.log` on first model download/benchmark.
+Use `halServer.py start`, `status`, or `stop` afterward. Terminal connections reuse
+running models. `STATE` defaults to `~/.local/state/halServer`; use `--state-dir`
+on both programs or set `HAL_STATE_DIR` to change it.
 
-Use ordinary prompts: **“Summarize the documentation for this software”** lets the
-model search and read relevant pages; **“Let me upload a chart, then explain it”**
-lets it request files and continue after preprocessing. The harness manages
-evidence, context limits and temporary model use. [Workflow details](docs/context-workflows.md).
+## Use ordinary prompts
+
+- “Summarize the installation documentation for this software.” The model can search
+  and read documentation through the satellite without a `/search` command.
+- “Let me upload a chart, then calculate the percentage change.” The harness can
+  request files, wait for preprocessing, inspect images, and continue the task.
+- “Turn these sales files into a Word report and an Excel workbook.” Generated files
+  are saved, downloaded, and restored with conversation history.
+- “Review this source directory and save recommendations as review.md.” Source files
+  are read as data; generated code is saved without execution.
+
+In the native window, compose a prompt before selecting/dropping files to send
+both together. Enter sends; Shift+Enter adds a line; Ctrl+Enter also sends.
+The CLI supports `/upload "path or directory" -- prompt`.
 
 | Command | Action |
 | --- | --- |
-| `/upload "path" -- prompt` | Attach files/directory and optionally run a prompt |
-| `/files`, `/files ID`, `/detach ID` | Inspect preprocessing or exclude a file from future prompts |
-| `/models`, `/model NODE` | List/select running chat models without clearing history |
-| `/image prompt`, `/images` | Generate an image or inspect the image backend configuration |
-| `/search query`, `/browse URL` | Optional shortcuts; the model can choose web tools itself |
-| `/approve ID`, `/deny ID` | Respond to a web-access request |
-| `/task prompt`, `/jobs`, `/watch ID` | Start, inspect, or reconnect to background work |
-| `/new`, `/sessions`, `/session ID` | Create or reopen a conversation |
-| `/history`, `/config`, `/help`, `/quit` | History, appearance settings, help, disconnect |
+| `/files`, `/files ID`, `/detach ID` | Inspect or exclude attachments |
+| `/models`, `/model NODE` | List/select running chat models; retain history |
+| `/image prompt`, `/images` | Generate an image or inspect its settings |
+| `/task prompt`, `/jobs`, `/watch ID` | Run or reconnect to background work |
+| `/approve ID`, `/deny ID` | Decide web permission; default is one approval per job |
+| `/search query`, `/browse URL` | Optional explicit web shortcuts |
+| `/new`, `/sessions`, `/session ID`, `/history` | Manage persistent conversations |
+| `/config show`, `/help`, `/quit` | Settings, commands, disconnect |
 
-The native window includes **Upload files** and **Upload directory** buttons.
-With `tkinterdnd2` installed, drop files or directories into the window. Most shell
-terminals also support dropping paths; press Enter to attach them.
-In the native window, write a prompt before choosing/dropping files to send both.
+## Inputs and outputs
 
-## Documents, spreadsheets, and images
-
-```sh
-python3 -m pip install -r requirements-documents.txt
-```
-
-Uploads are copied to private server storage and processed in the background.
-Docling handles PDF, DOCX, PPTX, XLSX and image OCR; CSV/JSON/text use lightweight
-readers, with an openpyxl fallback for XLSX. Formula text and cached values are
-preserved; formulas and macros are never executed. Image inputs are normalized for
-vision models. Relevant bounded excerpts enter subsequent prompts automatically.
-
-Prefetch Docling's OCR/layout models for offline use and set `docling_artifacts_path`
-in the upload configuration. A running vision model can inspect image attachments
-before the selected chat model reasons about the results; otherwise only extracted text is used.
-See [uploads and routing](docs/attachments-and-images.md) for setup and limits.
-
-## Image generation and returning to chat
-
-```sh
-python3 -m pip install -r requirements-images.txt
-```
-
-Edit `STATE/image_generation.json`: enable it, choose a Diffusers model and device,
-and either cache its weights or explicitly allow downloads. Restart halServer.
-The default template uses `stabilityai/sd-turbo` on CPU; choose a model/device that
-fits your hardware and review its license. Image creation is disabled until enabled.
-
-`/image` and clear image-creation prompts use this backend; chat models can also
-request it as a tool. Shared-GPU chat workers are unloaded, generation runs in a
-separate process, and affected workers are reloaded in cleanup after success or
-failure. The conversation's selected model and history are retained. Saved PNGs
-appear in the native window and are downloaded to `STATE/downloads` by default.
-
-## Configuration and details
-
-`STATE` defaults to `~/.local/state/halServer`; override it with `HAL_STATE_DIR` or
-`--state-dir PATH` on both programs.
-
-| File | Controls |
+| Use case | Processing |
 | --- | --- |
-| `teletype.json` beside the client | Font, colors, symbols, window and attachment UI; validates/reloads on edits |
-| `STATE/harness.json` | Web policy, context/tool budgets, upload timeout, satellite and provisioning |
-| `STATE/upload_settings.json` | Upload limits, OCR, model downloads and preprocessing |
-| `STATE/image_generation.json` | Image model, device, downloads, dimensions and generation limits |
+| Code/config/text | Source-aware directory uploads; bounded excerpts; downloadable source/Markdown/JSON |
+| Spreadsheets | Fast openpyxl XLSX reader; CSV/TSV; literal-value XLSX/CSV output |
+| Documents | Optional Docling for PDF/DOCX/PPTX and OCR; DOCX output with headings, paragraphs and tables |
+| Images | Normalized uploads; vision observations returned to the selected chat model |
+| Image generation | Optional local Diffusers worker; affected chat models reload after completion/failure |
 
-Server-side settings are copied from the repository templates on first use; restart
-halServer after changing them. Validate appearance with `teletype.py --check-config`.
+```sh
+python3 -m pip install -r requirements-documents.txt  # Docling, native drag/drop
+python3 -m pip install -r requirements-images.txt     # Local image generation
+```
+
+Prefetch Docling OCR/layout weights for offline use. Image generation starts
+disabled: configure `images.enabled`, `images.model` and `images.device` in
+`STATE/server.json`, cache the weights or explicitly allow downloads, then restart.
 Native fonts need Tk (`python3-tk` on Linux); external terminals control their own fonts.
 
-- [GPU allocation, quantization and model catalog](docs/model-management.md)
-- [Satellite ZeroMQ crawler, harness and web permissions](docs/crawler-harness.md)
-- [Uploads, model routing, image setup and validation](docs/attachments-and-images.md)
+## Configuration
+
+| File | Purpose |
+| --- | --- |
+| `STATE/server.json` | Editable `harness`, `uploads`, and `images` sections |
+| `teletype.json` beside the client | Font, colors, symbols, window and upload UI; validates/reloads on changes |
+| `STATE/config.json` | Generated hardware/model allocation plan from setup |
+
+Existing harness/upload/image settings migrate automatically into `server.json`
+on first use; originals are preserved. Once created, edit `server.json`. An explicit
+`--harness-config PATH` remains supported as an override. Restart the server after
+server-setting changes; appearance changes apply live.
+
+```sh
+python3 halServer.py config-check
+python3 halServer.py config-format                 # Validate, then format JSON
+python3 teletype.py --check-config
+```
+
+Use `--config-file PATH` with server check/format commands to select an exact file.
+See [workflow and optimization review](docs/optimization-review.md),
+[uploads/artifacts](docs/attachments-and-images.md), [crawler/harness](docs/crawler-harness.md),
+[model setup](docs/model-management.md), and [prompt workflows](docs/context-workflows.md).
 
 ## Checks and examples
 
 ```sh
 python3 -m unittest discover -s tests -v
+python3 tests/benchmark_runtime.py --baseline-ref main
 ```
 
-The suite uses local services and model fixtures; physical GPUs, OCR weights and
-real diffusion inference require target-machine validation.
-See [startup test results](docs/test-evidence/ollama-startup-unittest.txt);
-installer consent and failures use subprocess fixtures, without installing software.
+[Current test output](docs/test-evidence/optimization-unittest.txt) and
+[before/after overhead measurements](docs/test-evidence/optimization-benchmarks.json)
+use local services and model fixtures. Real models/GPUs, native desktop dialogs and
+public search egress need target-machine validation.
 
 <details>
 <summary>Earlier server and terminal captures (demo inference)</summary>

@@ -7,6 +7,8 @@ from Harness import Harness, WEB_TOOLS, DELEGATE_TOOL
 from attachments import AttachmentStore, IMAGES
 from model_routing import ImageManager
 from ollama_setup import ensure_ollama, find_ollama
+from artifacts import ArtifactStore
+from server_config import load_config, check_config, format_config, write_json as atomic_json
 from contextlib import contextmanager
 import http.client
 import json
@@ -145,22 +147,6 @@ ACTIVE = ("queued", "running", "waiting_approval", "waiting_upload")
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def atomic_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    try:
-        with temp.open("x", encoding="utf-8") as f:
-            os.chmod(temp, 0o600)
-            json.dump(value, f, indent=2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 def run_probe(args):
@@ -645,6 +631,13 @@ class Store:
                     state TEXT, created TEXT);
                 CREATE TABLE IF NOT EXISTS upload_requests(id TEXT PRIMARY KEY, job TEXT, session TEXT,
                     kind TEXT, message TEXT, state TEXT, attachment_ids TEXT DEFAULT '[]');
+                CREATE INDEX IF NOT EXISTS messages_session_id ON messages(session,id);
+                CREATE INDEX IF NOT EXISTS events_job_id ON events(job,id);
+                CREATE INDEX IF NOT EXISTS events_job_kind_id ON events(job,kind,id);
+                CREATE INDEX IF NOT EXISTS jobs_session_state ON jobs(session,state);
+                CREATE INDEX IF NOT EXISTS approvals_job_state ON approvals(job,state);
+                CREATE INDEX IF NOT EXISTS approvals_state ON approvals(state);
+                CREATE INDEX IF NOT EXISTS upload_requests_state ON upload_requests(state);
             ''')
             if "web_request" not in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}:
                 db.execute("ALTER TABLE jobs ADD COLUMN web_request TEXT")
@@ -690,6 +683,47 @@ class Store:
             params = (session, limit)
         return [json.loads(x["payload"]) for x in self.rows(sql, params)]
 
+    def context_history(self,session,char_budget):
+        """Read recent complete turns without materializing lifetime chat history.
+
+        The latest turn is always retained, even when oversized, so the harness
+        can compact its tool evidence or report that the prompt itself is too big.
+        Historical transcript replay continues to use history().
+        """
+        selected=[];pending=[];used=size=0
+        with self.connection() as database:
+            cursor=database.execute('SELECT role,payload FROM messages WHERE session=? ORDER BY id DESC',(session,))
+            for row in cursor:
+                pending.append(row['payload']);size+=len(row['payload'])
+                if row['role']!='user': continue
+                if selected and used+size>char_budget: break
+                selected.extend(pending);used+=size;pending=[];size=0
+                if used>=char_budget: break
+        if not selected: selected=pending
+        return [json.loads(payload) for payload in reversed(selected)]
+
+
+class TokenBuffer:
+    """Coalesce fast token bursts while preserving the first chunk and event order."""
+    def __init__(self,db,job,clock=None,interval=.05,max_chars=256):
+        self.db,self.job=db,job
+        self.clock=clock or time.monotonic
+        self.interval,self.max_chars=interval,max_chars
+        self.parts=[];self.length=0;self.last_flush=None
+
+    def write(self,text):
+        if not text: return
+        self.parts.append(text);self.length+=len(text)
+        current=self.clock()
+        if self.last_flush is None or self.length>=self.max_chars or current-self.last_flush>=self.interval:
+            self.flush(current)
+
+    def flush(self,current=None):
+        if not self.parts: return
+        self.db.event(self.job,'token',''.join(self.parts))
+        self.parts=[];self.length=0
+        self.last_flush=self.clock() if current is None else current
+
 
 def tool(name, description, properties, required):
     return {"type": "function", "function": {"name": name, "description": description,
@@ -704,15 +738,18 @@ class Hal:
         self.db = Store(self.state_dir / "hal.sqlite3")
         self.manifest = Manifest(state_dir)
         self.pool = ThreadPoolExecutor(max_workers=1)
-        # Separate node queues prevent queued Master requests from consuming every
-        # executor thread while the active Master waits for a Slave task.
-        self.node_pools = {n["id"]: ThreadPoolExecutor(max_workers=1) for n in config["nodes"]}
         self.stopping = threading.Event()
         self.submit_lock = threading.Lock()
         self.refresh_lock = threading.Lock()
         self.harness = Harness(state_dir,self.stopping,config.get("harness_config"))
+        # Human/network waits release the inference lock. Bounded job overlap lets
+        # other conversations use that model while a turn waits for user input.
+        parallel=self.harness.settings.get('max_parallel_jobs_per_model',4)
+        self.node_pools = {n['id']: ThreadPoolExecutor(max_workers=parallel) for n in config['nodes']}
         self.attachments = AttachmentStore(state_dir,self.db)
+        self.artifacts = ArtifactStore(state_dir)
         self.images = ImageManager(state_dir,workers,self.stopping)
+        self.images.artifacts = self.artifacts
         self.harness.startup(demo=config.get("demo",False))
 
     def node(self, node_id=None):
@@ -816,7 +853,7 @@ class Hal:
             if saved:
                 params = json.loads(saved)
                 name = "web_search" if "query" in params else "web_crawl"
-                args = {"query":params["query"]} if "query" in params else {"url":params["urls"][0]}
+                args = {"query":params["query"]} if "query" in params else {"urls":params["urls"]}
                 self.db.message(session,{"role":"assistant","content":"","tool_calls":[{"function":{"name":name,"arguments":args}}]})
                 result = self.web(jid,node,params)
                 self.db.message(session,{"role":"tool","tool_name":name,"content":json.dumps(result)})
@@ -841,21 +878,27 @@ class Hal:
             messages = self.context(node, session, jid, depth)
             content, thinking, calls = [], [], []
             buffer_tool_json = not node.get("tools")
-            with self.workers.locks[node["id"]]:
-                for event in self.workers.clients[node["id"]].stream(
-                        node["model"], messages, self.config["context"], tools if node.get("tools") else None):
-                    msg = event.get("message", {})
-                    if msg.get("content"):
-                        content.append(msg["content"])
-                        if buffer_tool_json:
-                            if "".join(content).lstrip() and not "".join(content).lstrip().startswith("{"):
-                                self.db.event(jid,"token","".join(content))
-                                buffer_tool_json=False
-                        else:
-                            self.db.event(jid, "token", msg["content"])
-                    if msg.get("thinking"):
-                        thinking.append(msg["thinking"])
-                    calls.extend(msg.get("tool_calls", []))
+            tokens=TokenBuffer(self.db,jid)
+            try:
+                with self.workers.locks[node["id"]]:
+                    for event in self.workers.clients[node["id"]].stream(
+                            node["model"], messages, self.config["context"], tools if node.get("tools") else None):
+                        msg = event.get("message", {})
+                        if msg.get("content"):
+                            content.append(msg["content"])
+                            if buffer_tool_json:
+                                if "".join(content).lstrip() and not "".join(content).lstrip().startswith("{"):
+                                    tokens.write("".join(content))
+                                    buffer_tool_json=False
+                            else:
+                                tokens.write(msg["content"])
+                        if msg.get("thinking"):
+                            thinking.append(msg["thinking"])
+                        calls.extend(msg.get("tool_calls", []))
+            finally:
+                # Flush before tools/completion/failure so replay never reorders
+                # buffered answer text behind later status events.
+                tokens.flush()
             if not calls and not node.get("tools"):
                 try:
                     instruction = json.loads("".join(content))
@@ -892,7 +935,14 @@ class Hal:
                     elif name == "web_search":
                         result = self.search(jid, node, args.get("query"))
                     elif name == "web_crawl":
-                        result = self.web(jid,node,{"urls":[args.get("url")]})
+                        if set(args)=={'url'}: params={'urls':[args['url']]}
+                        elif set(args)=={'urls'}: params=args
+                        else: raise ValueError('Provide url or urls for web_crawl')
+                        result = self.web(jid,node,params)
+                    elif name == "create_artifact":
+                        artifact=self.artifacts.create(args)
+                        self.db.event(jid,'artifact',artifact)
+                        result={'artifact':artifact}
                     elif name == "generate_image":
                         artifact=self.images.generate({'prompt':args.get('prompt')},node,lambda kind,value:self.db.event(jid,kind,value))
                         result={'artifact':artifact}
@@ -913,7 +963,7 @@ class Hal:
                 except (ValueError, KeyError, StopIteration, TypeError) as exc:
                     result = {"error": str(exc)}
                 tool_message={"role":"tool","tool_name":name,"content":json.dumps(result)}
-                if name=="generate_image" and isinstance(result,dict) and result.get("artifact"):
+                if name in ('generate_image','create_artifact') and isinstance(result,dict) and result.get("artifact"):
                     tool_message["artifacts"]=[result["artifact"]]
                 self.db.message(session,tool_message)
                 self.db.event(jid, "tool", {"name": name, "result": result})
@@ -927,8 +977,11 @@ class Hal:
                 # Permission covers this model's research workflow in this turn, including follow-up page reads.
                 decisions=self.db.rows("SELECT state FROM approvals WHERE job=? AND state IN ('approved','denied','expired') ORDER BY rowid DESC LIMIT 1",(jid,))
                 return decisions[0]['state']=='approved' if decisions else self.approve_web(jid,node,label)
+            sequence=self.db.rows("SELECT COUNT(*) AS n FROM events WHERE job=? AND kind='web_result'",(jid,))[0]['n']+1
+            # Source IDs stay unique across research rounds and retained user turns.
             return self.harness.execute(params,approve,
-                                        self.config["context"],lambda kind,value:self.db.event(jid,kind,value))
+                self.config["context"],lambda kind,value:self.db.event(jid,kind,value),
+                source_prefix=f'{jid}.R{sequence}.')
         except (ValueError,OSError) as exc:
             self.db.event(jid,"web_status",{"state":"failed","error":str(exc)})
             return {"error":str(exc),"untrusted_source_data":True}
@@ -968,12 +1021,13 @@ class Hal:
     def status(self):
         return dict(service="halServer", mode="DEMO — no inference" if self.config.get("demo") else self.config["mode"],
                     started=self.config.get("started"), nodes=self.config["nodes"],
-                    jobs=self.db.rows("SELECT id,node,state FROM jobs ORDER BY created DESC LIMIT 20"),
+                    jobs=self.db.rows("SELECT id,node,state FROM jobs ORDER BY rowid DESC LIMIT 20"),
                     approvals=self.db.rows("SELECT * FROM approvals WHERE state='pending'"),
                     upload_requests=self.db.rows("SELECT * FROM upload_requests WHERE state='pending'"),
                     manifest_updating=self.refresh_lock.locked(),
                     uploads={'options':self.attachments.options},
                     image_generation={'enabled':self.images.options['enabled'],'model':self.images.options['model'],'config':str(self.images.path)},
+                    configuration={'server':str(self.state_dir/'server.json'),'client':'teletype.json'},
                     harness={"config":str(self.harness.path),"enabled":self.harness.settings["enabled"],
                              "web_permission":self.harness.settings["web_permission"],
                              "satellite":self.harness.remote.status()})
@@ -1038,9 +1092,12 @@ def handler_for(hal, token):
                     hal.db.execute('UPDATE attachments SET active=0 WHERE id=? AND session=?',(body['id'],body['session']))
                     return self.reply(200,{'ok':True})
                 if self.command=='GET' and path.path.startswith('/artifacts/'):
-                    raw=hal.images.artifact_path(path.path.rsplit('/',1)[-1]).read_bytes()
+                    artifact_path,descriptor=hal.artifacts.resolve(path.path.rsplit('/',1)[-1])
+                    raw=artifact_path.read_bytes()
                     self.send_response(200)
-                    self.send_header('Content-Type','image/png')
+                    self.send_header('Content-Type',descriptor['mime_type'])
+                    self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+parse.quote(descriptor['name'],safe=''))
+                    self.send_header('ETag','"'+descriptor['sha256']+'"')
                     self.send_header('Content-Length',str(len(raw)))
                     self.send_header('Cache-Control','no-store')
                     self.end_headers()
@@ -1217,7 +1274,7 @@ def setup(args, state_dir):
     hours = float(answer)
     if hours < 0 or not hours < float("inf"):
         raise ValueError("Polling hours must be finite and nonnegative")
-    print("Each running model will request permission for each web search in Teletype.")
+    print("Web access follows the harness policy in server.json; the default asks once per model job.")
     config = dict(mode=mode, port=args.port, context=args.context_length, nodes=nodes,
                   poll_hours=hours, resources=resources, approval_timeout=900)
     atomic_json(Path(state_dir) / "config.json", config)
@@ -1226,7 +1283,7 @@ def setup(args, state_dir):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", nargs="?", default="setup", choices=["setup", "start", "stop", "status", "resources", "catalog", "manifest-update"])
+    parser.add_argument("command", nargs="?", default="setup", choices=["setup", "start", "stop", "status", "resources", "catalog", "manifest-update", "config-check", "config-format"])
     parser.add_argument("--state-dir", type=Path, default=DEFAULT_STATE)
     parser.add_argument("--foreground", action="store_true")
     parser.add_argument("--demo", action="store_true", help="Deterministic integration fixture, no model or download")
@@ -1234,14 +1291,22 @@ def main(argv=None):
     parser.add_argument("--worker-port", type=int, default=11500)
     parser.add_argument("--context-length", type=int, default=4096)
     parser.add_argument("--gpu-profile", type=Path)
-    parser.add_argument("--harness-config", type=Path, help="Harness options JSON; default STATE/harness.json")
+    parser.add_argument("--harness-config", type=Path, help="Optional legacy harness JSON override; defaults to the harness section of STATE/server.json")
     parser.add_argument("--family", action="append", help="Limit manifest update to a family (repeatable)")
+    parser.add_argument("--config-file", type=Path, help="Exact server JSON for config-check/config-format; default STATE/server.json")
     args = parser.parse_args(argv)
     state_dir = args.state_dir.expanduser().resolve()
     try:
         if not 1 <= args.port <= 65535 or not 1 <= args.worker_port <= 65535 or args.context_length < 2048:
             raise ValueError("Ports must be 1–65535 and context length at least 2048")
         state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if args.command in ('config-check','config-format'):
+            path=args.config_file.expanduser().resolve() if args.config_file else state_dir/'server.json'
+            (format_config if args.command=='config-format' else check_config)(path)
+            print(('Formatted: ' if args.command=='config-format' else 'Configuration valid: ')+str(path))
+            return 0
+        if args.config_file:
+            raise ValueError('--config-file applies to config-check/config-format; use --state-dir for server startup')
         if args.command == "resources":
             print(json.dumps(apply_profile(detect_resources(state_dir), args.gpu_profile), indent=2))
             return 0
@@ -1269,6 +1334,7 @@ def main(argv=None):
         if status:
             print("halServer already running. Open python3 teletype.py")
             return 0
+        load_config(state_dir)
         if args.demo:
             config = dict(demo=True, mode="demo", port=args.port, context=args.context_length, nodes=[
                 dict(id="demo-1", model="DEMO-fixture", role="Master", devices=[], tools=False, tokens_per_second=0)])

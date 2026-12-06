@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""A reconnecting teletype for halServer. Python 3.10+, standard library only."""
+"""A reconnecting teletype for halServer. Python 3.10+, optional native Tk window."""
 import argparse
 import base64
+from collections import deque
+import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
-import shutil
+import queue
+import re
 import subprocess
 import sys
 import threading
@@ -14,7 +16,7 @@ import time
 from urllib import error, parse, request
 import uuid
 from teletype_config import Config, DEFAULT_PATH, printable
-from attachments import collect_paths, path_arguments
+from attachments import collect_paths, path_arguments, IMAGES, DOCUMENTS, TEXT, SUPPORTED, SOURCE_NAMES
 
 ACTIVE = ('queued','running','waiting_approval','waiting_upload')
 
@@ -39,7 +41,7 @@ HELP = """/help                    Commands
 /search QUERY            Optional shortcut; models can research ordinary prompts
 /browse URL              Optional shortcut for reading a page
 /cancel-upload ID        Cancel a model's pending upload request
-/config                  Show appearance configuration path and validation status
+/config [show]           Client/server settings paths; show prints client JSON
 /catalog                 List manifest entries (setup filters by hardware)
 /update                  Poll the current model catalog in the background
 /quit                    Close Teletype; halServer and tasks keep running
@@ -48,54 +50,121 @@ HELP = """/help                    Commands
 
 def display_text(text):
     # Model/search output must not execute terminal control sequences (OSC52 etc.).
-    return "".join(ch for ch in str(text) if ch in "\n\t" or (ord(ch) >= 32 and not 127 <= ord(ch) <= 159))
+    return printable(text, {'symbols': {'unicode': True}})
+
+
+def is_image_artifact(value):
+    if value.get('kind')=='file': return False
+    mime=value.get('mime_type') or ''
+    if not isinstance(mime,str): return False
+    return value.get('kind')=='image' or mime.startswith('image/') or (
+        not mime and str(value.get('name','')).lower().endswith('.png'))
+
+
+def artifact_filename(identifier,name):
+    # Keep the UUID cache key and extension while fitting a filesystem component
+    # even when the display name contains multi-byte Unicode characters.
+    stem,suffix=os.path.splitext(name)
+    safe=re.sub(r'[:<>"|?*]','_',stem).rstrip(' .') or 'artifact'
+    suffix=re.sub(r'[:<>"|?*]','_',suffix)[:20].rstrip(' .')
+    prefix='' if identifier in safe else identifier+'-'
+    budget=250-len((prefix+suffix).encode('utf-8'))
+    safe=safe.encode('utf-8')[:max(1,budget)].decode('utf-8',errors='ignore') or 'artifact'
+    return prefix+safe+suffix
 
 
 class Client:
     def __init__(self, state_dir):
         self.state_dir = Path(state_dir)
         self.opener = request.build_opener(request.ProxyHandler({}))
+        self.connection_lock = threading.Lock()
+        self.connection_signature = None
+        self.connection = None
+
+    def _connection(self, force=False):
+        """Cache parsed credentials while still observing atomic server restarts."""
+        paths = [self.state_dir / 'connection.json', self.state_dir / 'token']
+        with self.connection_lock:
+            signature = tuple((s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                              for s in (path.stat() for path in paths))
+            if force or signature != self.connection_signature:
+                info = json.loads(paths[0].read_text())
+                token = paths[1].read_text().strip()
+                url = parse.urlsplit(info['url'])
+                url.port  # Validate malformed port numbers before constructing a request.
+                if (url.scheme != 'http' or url.hostname != '127.0.0.1' or url.username or url.password
+                        or url.path not in ('', '/') or url.query or url.fragment):
+                    raise ValueError('Expected the loopback halServer URL')
+                self.connection = (info['url'].rstrip('/'), token)
+                self.connection_signature = signature
+            return self.connection
+
+    def _open(self, path, data=None, timeout=3):
+        for attempt in range(2):
+            url, token = self._connection(force=bool(attempt))
+            req = request.Request(url + path, data=data,
+                                  headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+            try:
+                return self.opener.open(req, timeout=timeout)
+            except error.HTTPError as exc:
+                # A rotation can land between reading the token and sending the request.
+                if exc.code != 401 or attempt:
+                    raise
+                exc.close()
 
     def call(self, path, payload=None, timeout=3):
-        # Reread connection details on every request: a server restart can change its port.
         try:
-            info = json.loads((self.state_dir / "connection.json").read_text())
-            token = (self.state_dir / "token").read_text().strip()
-            url = parse.urlsplit(info["url"])
-            if url.scheme != "http" or url.hostname != "127.0.0.1" or url.username or url.password:
-                raise ValueError("Expected the loopback halServer URL")
-            req = request.Request(info["url"] + path, data=None if payload is None else json.dumps(payload).encode(),
-                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-            with self.opener.open(req, timeout=timeout) as response:
+            data = None if payload is None else json.dumps(payload).encode()
+            with self._open(path, data, timeout) as response:
                 return json.load(response)
         except error.HTTPError as exc:
-            try:
-                detail = json.load(exc).get("error", str(exc))
-            except (OSError, ValueError):
-                detail = str(exc)
+            with exc:
+                try:
+                    detail = json.load(exc).get("error", str(exc))
+                except (OSError, ValueError):
+                    detail = str(exc)
             raise ValueError(detail) from exc
         except (OSError, KeyError, ValueError) as exc:
             raise ValueError(f"Cannot reach halServer: {exc}. Start python3 halServer.py start") from exc
 
 
-    def download(self,path,target):
-        if not path.startswith('/artifacts/'): raise ValueError('Invalid artifact URL')
-        info=json.loads((self.state_dir/'connection.json').read_text())
-        parsed=parse.urlsplit(info['url'])
-        if parsed.scheme!='http' or parsed.hostname!='127.0.0.1' or parsed.username or parsed.password:
-            raise ValueError('Expected loopback artifact server')
-        token=(self.state_dir/'token').read_text().strip()
-        req=request.Request(info['url']+path,headers={'Authorization':'Bearer '+token})
-        with self.opener.open(req,timeout=15) as response:
-            data=response.read(16*1024**2+1)
-        if len(data)>16*1024**2 or not data.startswith(b'\x89PNG\r\n\x1a\n'):
-            raise ValueError('Invalid image artifact')
-        target=Path(target);target.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+    def download(self,path,target,metadata=None):
+        if not re.fullmatch(r'/artifacts/[0-9a-f]{32}',path): raise ValueError('Invalid artifact URL')
+        metadata=metadata or {}
+        expected_size=metadata.get('size_bytes')
+        expected_hash=metadata.get('sha256')
+        if (expected_size is None)!=(expected_hash is None):
+            raise ValueError('Artifact descriptor needs both size and digest')
+        if expected_size is not None and (type(expected_size) is not int or not 0<=expected_size<=16*1024**2):
+            raise ValueError('Invalid artifact size')
+        if expected_hash is not None and (not isinstance(expected_hash,str) or not re.fullmatch('[0-9a-f]{64}',expected_hash)):
+            raise ValueError('Invalid artifact digest')
+        legacy_image=expected_hash is None and expected_size is None
+        def valid(data):
+            if len(data)>16*1024**2 or expected_size is not None and len(data)!=expected_size: return False
+            if expected_hash is not None and hashlib.sha256(data).hexdigest()!=expected_hash: return False
+            return not legacy_image or data.startswith(b'\x89PNG\r\n\x1a\n')
+        target=Path(target)
         if target.is_symlink(): raise ValueError('Refusing to replace a symlink')
+        # UUID artifacts are immutable. New descriptors authenticate cache contents;
+        # legacy image descriptors additionally need a complete PNG end marker.
+        if target.is_file() and target.stat().st_size<=16*1024**2:
+            with target.open('rb') as stream: cached=stream.read(16*1024**2+1)
+            complete=not legacy_image or cached.endswith(b'\x00\x00\x00\x00IEND\xaeB`\x82')
+            if complete and valid(cached):
+                return target.resolve()
+        with self._open(path,timeout=15) as response:
+            data=response.read(16*1024**2+1)
+        if not valid(data):
+            raise ValueError('Artifact size, digest or format did not match its descriptor')
+        target.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
         temporary=target.with_name(target.name+'.'+uuid.uuid4().hex+'.tmp')
-        with temporary.open('xb') as out:
-            os.chmod(temporary,0o600);out.write(data)
-        os.replace(temporary,target)
+        try:
+            with temporary.open('xb') as out:
+                os.chmod(temporary,0o600);out.write(data)
+            os.replace(temporary,target)
+        finally:
+            temporary.unlink(missing_ok=True)
         return target.resolve()
 
 
@@ -108,13 +177,24 @@ class Terminal:
         self.notified, self.finished = set(), set()
         self.artifacts_seen=set()
         self.upload_notified=set()
+        self.status_lock=threading.Lock()
+        self.cached_status=None
+        self.status_checked=0.0
 
     def say(self, text="", end="\n"):
         with self.output_lock:
-            print(printable(text,self.config.snapshot()), end=end, flush=True)
+            print(self.config.render(text), end=end, flush=True)
 
     def read_line(self):
-        return input("\n"+self.config.snapshot()["prompt"])
+        return input("\n"+self.config.setting('prompt'))
+
+    def poll_status(self,max_age=.5):
+        # The monitor and foreground watcher share a short-lived snapshot.
+        with self.status_lock:
+            if self.cached_status is None or time.monotonic()-self.status_checked>=max_age:
+                self.cached_status=self.client.call('/status')
+                self.status_checked=time.monotonic()
+            return self.cached_status
 
     def config_event(self,event):
         self.say("Appearance configuration reloaded." if event['ok'] else
@@ -180,9 +260,19 @@ class Terminal:
         if len(identifier)!=32 or any(c not in '0123456789abcdef' for c in identifier): raise ValueError('Invalid image artifact ID')
         folder=self.config.snapshot()['attachments']['download_dir']
         folder=Path(folder).expanduser() if folder else self.client.state_dir/'downloads'
-        local=self.client.download('/artifacts/'+identifier,folder/('generated-'+identifier+'.png'))
+        name=value.get('name','generated-'+identifier+'.png')
+        if (not isinstance(name,str) or not 1<=len(name)<=160 or name in ('.','..') or '/' in name or '\\' in name
+                or any(ord(c)<32 or 127<=ord(c)<=159 for c in name)):
+            raise ValueError('Invalid artifact filename')
+        image=is_image_artifact(value)
+        filename=artifact_filename(identifier,name)
+        try:
+            local=self.client.download('/artifacts/'+identifier,folder/filename,value)
+        except (OSError,ValueError) as exc:
+            self.say('Download unavailable: '+str(exc)+'. The artifact remains on halServer; /history retries.')
+            return None
         self.artifacts_seen.add(identifier)
-        self.say('IMAGE> '+str(local))
+        self.say(('IMAGE> ' if image else 'FILE> ')+str(local))
         return local
 
     @staticmethod
@@ -206,12 +296,12 @@ class Terminal:
                 self.say(f"\nUPLOAD REQUEST | {item['message']}\n  /watch {item['job']} to select files, or /cancel-upload {item['id']}")
 
     def monitor(self):
-        while not self.closed.wait(self.config.snapshot()["monitor_seconds"]):
+        while not self.closed.wait(self.config.setting('monitor_seconds')):
             try:
-                status = self.client.call("/status")
+                status = self.poll_status()
                 self.permissions(status)
                 for item in status["jobs"]:
-                    if self.config.snapshot()["show_task_notifications"] and item["state"] not in ACTIVE and item["id"] not in self.finished:
+                    if self.config.setting('show_task_notifications') and item["state"] not in ACTIVE and item["id"] not in self.finished:
                         self.finished.add(item["id"])
                         self.say(f"\nTASK {item['id']} {item['state']} | /watch {item['id']}")
             except ValueError:
@@ -246,16 +336,25 @@ class Terminal:
     def watch(self, jid):
         self.finished.add(jid)
         cursor = 0
+        next_state_check = 0.0
+        next_status_check = 0.0
         self.say(f"HAL [{jid}]> ", end="")
         try:
             while not self.closed.is_set():
                 records = self.client.call("/events?" + parse.urlencode({"job": jid, "after": cursor}))
+                token_parts=[]
+                def flush_tokens():
+                    if token_parts:
+                        self.say(''.join(token_parts),end='')
+                        token_parts.clear()
                 for event in records:
                     cursor = event["id"]
                     data = json.loads(event["payload"])
                     if event["kind"] == "token":
-                        self.say(data, end="")
-                    elif event['kind']=='artifact':
+                        token_parts.append(data)
+                        continue
+                    flush_tokens()
+                    if event['kind']=='artifact':
                         self.artifact(data)
                     elif event['kind']=='model_route':
                         if data['state']=='switching': self.say('\nUsing '+data['to']+' for this request…')
@@ -278,26 +377,34 @@ class Terminal:
                     elif event["kind"] == "completed":
                         self.say()
                         return
-                job = self.client.call("/jobs/" + parse.quote(jid, safe=""))
-                if job["state"] not in ACTIVE and len(records) < 500:
-                    # Fetch again when a job completed between event and state reads.
-                    more = self.client.call("/events?" + parse.urlencode({"job": jid, "after": cursor}))
-                    if more:
-                        continue
-                    self.say("\n" + (job["error"] or job["result"]))
-                    return
-                status = self.client.call("/status")
-                for value in status.get('upload_requests',[]):
-                    if value['job']==jid: self.handle_upload_request(value)
-                self.permissions(status)
-                if any(a["job"] == jid for a in status["approvals"]):
-                    self.say("\nTask waiting for search permission. Reply with /approve or /deny; /watch resumes output.")
-                    return
-                # A Master can also be awaiting a Slave's permission request.
-                if status["approvals"]:
-                    self.say("\nSearch permission pending; task continues after your decision.")
-                    return
-                time.sleep(.1)
+                flush_tokens()
+                if len(records)>=500:
+                    continue  # Drain a replay backlog without idle waits or status round trips.
+                moment=time.monotonic()
+                if moment>=next_state_check:
+                    job = self.client.call("/jobs/" + parse.quote(jid, safe=""))
+                    next_state_check=moment+.5
+                    if job['state'] not in ACTIVE:
+                        # Fetch again when a job completed between event and state reads.
+                        more = self.client.call("/events?" + parse.urlencode({"job": jid, "after": cursor}))
+                        if more:
+                            continue
+                        self.say("\n" + (job["error"] or job["result"]))
+                        return
+                if moment>=next_status_check:
+                    status = self.poll_status()
+                    next_status_check=moment+.5
+                    for value in status.get('upload_requests',[]):
+                        if value['job']==jid: self.handle_upload_request(value)
+                    self.permissions(status)
+                    if any(a["job"] == jid for a in status["approvals"]):
+                        self.say("\nTask waiting for search permission. Reply with /approve or /deny; /watch resumes output.")
+                        return
+                    # A Master can also be awaiting a Slave's permission request.
+                    if status["approvals"]:
+                        self.say("\nSearch permission pending; task continues after your decision.")
+                        return
+                self.closed.wait(.1)
         except KeyboardInterrupt:
             self.say("\nDetached. Task continues on halServer; /watch " + jid)
 
@@ -390,6 +497,12 @@ class Terminal:
             self.chat("Use web evidence to answer this request: "+arg,params)
         elif command == "/config":
             self.say(f"Appearance: {self.config.path} | "+(self.config.error or "valid"))
+            if arg=='show': self.say(json.dumps(self.config.snapshot(),indent=2,ensure_ascii=False))
+            try:
+                server=self.poll_status(max_age=0).get('configuration',{}).get('server')
+                if server: self.say('Server settings: '+server)
+            except ValueError:
+                self.say('Server settings path is available when halServer is connected.')
         elif command == "/catalog":
             manifest = self.client.call("/manifest")
             self.say(f"Manifest checked {manifest.get('checked_at')} | {manifest['scope']}")
@@ -465,6 +578,205 @@ class Terminal:
         return 0
 
 
+def apply_style(root,output,entry,settings):
+    font=(settings['font']['family'],settings['font']['size'],settings['font']['weight'])
+    colors=settings['colors']
+    root.title(settings['window']['title'])
+    root.geometry(f"{settings['window']['width']}x{settings['window']['height']}")
+    for widget in (output,entry):
+        widget.configure(font=font,background=colors['background'],foreground=colors['foreground'],
+                         insertbackground=colors['accent'])
+    output.tag_configure('artifact_link',foreground=colors['accent'],underline=True)
+
+
+def drain_render_events(events,limit=256):
+    """Coalesce adjacent text and leave a frame boundary for input/style events."""
+    result=[];parts=[]
+    for _ in range(limit):
+        try: kind,data=events.get_nowait()
+        except queue.Empty: break
+        if kind=='output':
+            parts.append(data)
+            continue
+        if parts:
+            result.append(('output',''.join(parts)));parts.clear()
+        result.append((kind,data))
+    if parts: result.append(('output',''.join(parts)))
+    return result
+
+
+def append_window_text(output,text,tags=()):
+    # Streaming should not pull a reader away from an earlier paragraph.
+    follow=output.yview()[1]>=.999
+    output.configure(state='normal')
+    try:
+        output.insert('end',text,tags)
+        if follow: output.see('end')
+    finally:
+        output.configure(state='disabled')
+
+
+def reveal_file(path):
+    path=Path(path).resolve()
+    if sys.platform=='win32': argv=['explorer.exe','/select,'+str(path)]
+    elif sys.platform=='darwin': argv=['open','-R',str(path)]
+    else: argv=['xdg-open',str(path.parent)]
+    subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+
+def upload_filetypes(kind='files'):
+    extensions=IMAGES if kind=='image' else DOCUMENTS|TEXT if kind=='document' else SUPPORTED
+    names=[] if kind=='image' else sorted(SOURCE_NAMES|{name.capitalize() for name in SOURCE_NAMES})
+    return [('Images' if kind=='image' else 'Documents' if kind=='document' else 'Supported files',
+             ' '.join(['*'+suffix for suffix in sorted(extensions)]+names))]
+
+
+def take_composer(entry):
+    text=entry.get('1.0','end-1c')
+    entry.delete('1.0','end')
+    return text if text.strip() else ''
+
+
+def submit_composer(entry,lines,echo,event=None):
+    # Let the Text widget insert Shift+Enter naturally; plain/Ctrl+Enter submits.
+    if event is not None and event.state & 0x1: return None
+    text=take_composer(entry)
+    if text:
+        echo(text);lines.put(text)
+    return 'break'
+
+
+def dropped_files(root,data):
+    """TkDnD provides a Tcl list, not a shell command (including paths with braces)."""
+    paths=[]
+    for value in root.tk.splitlist(data):
+        if value.startswith('file://'):
+            parsed=parse.urlsplit(value)
+            if parsed.netloc not in ('','localhost'): raise ValueError('Remote file URLs are unsupported')
+            value=parse.unquote(parsed.path)
+            if os.name=='nt' and re.match(r'^/[A-Za-z]:',value): value=value[1:]
+        paths.append(Path(value).expanduser())
+    return paths
+
+
+def run_window(client,session,config):
+    import tkinter as tk
+    from tkinter import filedialog
+    from tkinter.scrolledtext import ScrolledText
+    try:
+        from tkinterdnd2 import TkinterDnD,DND_FILES
+        root_class=TkinterDnD.Tk
+    except ImportError:
+        root_class=tk.Tk;DND_FILES=None
+    try: root=root_class()
+    except tk.TclError as exc:
+        raise ValueError('Cannot open a native terminal window; check the desktop display or run without --window') from exc
+    toolbar=tk.Frame(root);toolbar.pack(fill='x')
+    output=ScrolledText(root,wrap='word',state='disabled');output.pack(fill='both',expand=True)
+    entry=tk.Text(root,height=4,wrap='word',undo=True);entry.pack(fill='x')
+    tk.Label(root,text='Enter: send  |  Shift+Enter: new line  |  Ctrl+Enter: send').pack(fill='x')
+    events,lines=queue.Queue(),queue.Queue();previews=deque(maxlen=16);file_links=0
+    class WindowTerminal(Terminal):
+        def say(self,text='',end='\n'):
+            events.put(('output',self.config.render(text)+end))
+        def read_line(self):
+            while not self.closed.is_set():
+                self.say(self.config.setting('prompt'),end='')
+                line=lines.get()
+                if line is None: raise EOFError
+                if isinstance(line,tuple) and line[0]=='upload':
+                    try:
+                        self.upload(line[1])
+                        if len(line)>2 and line[2]: return line[2]
+                    except (ValueError,OSError) as exc: self.say('Upload error: '+str(exc))
+                    continue
+                return line
+            raise EOFError
+        def config_event(self,event):
+            super().config_event(event)
+            if event['ok']: events.put(('style',event['config']))
+        def artifact(self,value):
+            local=super().artifact(value)
+            if local:
+                if is_image_artifact(value) and self.config.setting('attachments','preview_images'):
+                    events.put(('image',local))
+                elif not is_image_artifact(value):
+                    events.put(('file_link',(local,value.get('name',local.name))))
+            return local
+        def select_upload(self,value):
+            self.say('\n'+value['message'])
+            result=queue.Queue(maxsize=1)
+            events.put(('select_upload',(value,result)))
+            while not self.closed.is_set():
+                try: return result.get(timeout=.2)
+                except queue.Empty: pass
+            return None
+    terminal=WindowTerminal(client,session,config)
+    apply_style(root,output,entry,config.snapshot())
+    def queue_files(paths):
+        if paths:
+            # A composed prompt and a drop/picker selection travel through the same queue.
+            prompt=take_composer(entry)
+            if prompt: terminal.say(prompt)
+            lines.put(('upload',tuple(Path(path) for path in paths),prompt))
+            entry.focus_set()
+    tk.Button(toolbar,text='Upload files',command=lambda:queue_files(filedialog.askopenfilenames(parent=root,filetypes=upload_filetypes()))).pack(side='left')
+    tk.Button(toolbar,text='Upload directory',command=lambda:queue_files([folder] if (folder:=filedialog.askdirectory(parent=root)) else [])).pack(side='left')
+    tk.Label(toolbar,text='Drop files here' if DND_FILES else 'Install tkinterdnd2 for drag-and-drop; upload buttons are available').pack(side='left')
+    def drop(event):
+        if not config.setting('attachments','drag_and_drop'): return 'refuse_drop'
+        try: queue_files(dropped_files(root,event.data))
+        except ValueError as exc: terminal.say('Upload error: '+str(exc));return 'refuse_drop'
+        return 'copy'
+    if DND_FILES:
+        for widget in (root,output,entry):
+            widget.drop_target_register(DND_FILES);widget.dnd_bind('<<Drop>>',drop)
+    def submit(event=None):
+        return submit_composer(entry,lines,terminal.say,event)
+    entry.bind('<Return>',submit);entry.bind('<Control-Return>',submit);entry.focus_set()
+    def close(): terminal.closed.set();lines.put(None);root.destroy()
+    root.protocol('WM_DELETE_WINDOW',close)
+    def work():
+        try: terminal.run()
+        except Exception as exc: events.put(('output','Error: '+str(exc)+'\n'))
+        finally: events.put(('finished',None))
+    threading.Thread(target=work,daemon=True).start()
+    def pump():
+        nonlocal file_links
+        for kind,data in drain_render_events(events):
+            if kind=='style': apply_style(root,output,entry,data)
+            elif kind=='select_upload':
+                value,result=data
+                if value['kind']=='directory':
+                    folder=filedialog.askdirectory(parent=root,title=value['message'])
+                    selected=[folder] if folder else []
+                else:
+                    selected=filedialog.askopenfilenames(parent=root,title=value['message'],filetypes=upload_filetypes(value['kind']))
+                result.put([Path(path) for path in selected])
+            elif kind=='finished': entry.configure(state='disabled')
+            elif kind=='file_link':
+                local,name=data;file_links+=1;tag='artifact_'+str(file_links)
+                append_window_text(output,'Show '+config.render(name)+' in folder\n',(tag,'artifact_link'))
+                def reveal(_event,path=local):
+                    try: reveal_file(path)
+                    except OSError as exc: terminal.say('Cannot open the download directory: '+str(exc))
+                output.tag_bind(tag,'<Button-1>',reveal)
+            elif kind=='image':
+                try:
+                    from PIL import Image,ImageTk
+                    with Image.open(data) as image:
+                        if image.width*image.height>1024**2: raise ValueError('Preview pixel limit exceeded')
+                        image.thumbnail((640,640));preview=ImageTk.PhotoImage(image.copy(),master=root)
+                    previews.append(preview)
+                    output.configure(state='normal');output.image_create('end',image=preview);output.insert('end','\n');output.see('end');output.configure(state='disabled')
+                except Exception as exc: terminal.say('Image saved; preview unavailable: '+str(exc))
+            else:
+                append_window_text(output,data)
+        if not terminal.closed.is_set(): root.after(10 if not events.empty() else 50,pump)
+    root.after(50,pump);root.mainloop()
+    return 0
+
+
 def spawn_terminal(arguments):
     argv = [sys.executable, str(Path(__file__).resolve()), '--window', *arguments]
     kwargs={'start_new_session':True} if os.name!='nt' else {'creationflags':subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -491,7 +803,6 @@ def main(argv=None):
             return 0
         client=Client(args.state_dir.expanduser())
         if args.window:
-            from teletype_window import run_window
             return run_window(client,args.session,config)
         return Terminal(client, args.session, config).run()
     except ImportError:
